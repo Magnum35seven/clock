@@ -35,7 +35,8 @@ const ctx = cv.getContext('2d');
 const TAU = Math.PI * 2;
 const rad = d => d * Math.PI / 180;
 
-let W = 0, H = 0, dpr = 1, stat = null;
+let W = 0, H = 0, dpr = 1;
+let back = null, front = null, vig = null;
 let L = {};
 let tx = 0, ty = 0, gx = 0, gy = 0;
 let battery = 0.8, charging = false;
@@ -56,34 +57,179 @@ function mulberry(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Ma
 function lin(c, x0, y0, x1, y1, stops) { const g = c.createLinearGradient(x0, y0, x1, y1); stops.forEach(([o, col]) => g.addColorStop(o, col)); return g; }
 const px = (g, a, r) => g.cx + Math.cos(a) * r;
 const py = (g, a, r) => g.cy + Math.sin(a) * r;
+const clamp01 = v => Math.min(1, Math.max(0, v));
+const wob = (t, s) => (Math.sin(t * .9 + s) + .6 * Math.sin(t * 2.3 + s * 1.7) + .3 * Math.sin(t * 5.1 + s * .6)) / 1.9;
+
+function mkCanvas() {
+  const c = document.createElement('canvas');
+  c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
+  const x = c.getContext('2d');
+  x.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return [c, x];
+}
+
+// ---------- spring-damped needles ----------
+class Spring {
+  constructor(k, c) { this.k = k; this.c = c; this.p = 0; this.v = 0; this.init = false; }
+  step(dt, target) {
+    if (!this.init) { this.p = target; this.init = true; }
+    const a = this.k * (target - this.p) - this.c * this.v;
+    this.v += a * dt; this.p += this.v * dt;
+    return this.p;
+  }
+}
+const SP = {
+  tl: new Spring(45, 7),  tlb: new Spring(22, 3.5),
+  tr: new Spring(60, 8),  trb: new Spring(90, 4.5),
+  bl: new Spring(50, 7),  blb: new Spring(240, 13),
+  br: new Spring(45, 7),  brb: new Spring(30, 5)
+};
+const twitchAt = { tl: 0, tr: 0, bl: 0, br: 0 };
+let brbTarget = .5, brbNext = 0;
 
 // ---------- layout ----------
 function layout() {
   const vw = Math.min(W, H * 0.5), ox = (W - vw) / 2, u = Math.min(vw, H * 0.45);
   const X = f => ox + vw * f;
-  L.X = X; L.vw = vw;
-  L.main = { cx: X(.5), cy: H * .43, r: u * .36 };
-  L.sub  = { cx: L.main.cx, cy: L.main.cy + L.main.r * .40, r: L.main.r * .27 };
-  L.tl = { cx: X(.22), cy: H * .16, r: u * .13 };
-  L.tr = { cx: X(.78), cy: H * .16, r: u * .13 };
-  L.bl = { cx: X(.26), cy: H * .70, r: u * .13 };
-  L.br = { cx: X(.74), cy: H * .70, r: u * .13 };
+  L.X = X; L.vw = vw; L.u = u;
+  L.main  = { cx: X(.5), cy: H * .43, r: u * .36 };
+  L.sub   = { cx: L.main.cx, cy: L.main.cy + L.main.r * .40, r: L.main.r * .27 };
+  L.tl    = { cx: X(.22), cy: H * .16, r: u * .13 };
+  L.tr    = { cx: X(.78), cy: H * .16, r: u * .13 };
+  L.bl    = { cx: X(.26), cy: H * .70, r: u * .13 };
+  L.br    = { cx: X(.74), cy: H * .70, r: u * .13 };
+  L.scope = { cx: X(.5),  cy: H * .165, r: u * .085 };
+  L.rotor = { cx: X(.5),  cy: H * .668, r: u * .080 };
+  L.cyl   = { x: X(.20), y: H * .835, w: vw * .60, h: H * .07 };
+  L.gold  = { x: X(.44), y: H * .07, w: vw * .12, h: H * .025 };
+  L.lamp  = { x: X(.44), y: H * .7565, w: vw * .12, h: H * .017 };
+  L.dateWin = { x: L.main.cx + L.main.r * .40, y: L.main.cy - L.main.r * .065, w: L.main.r * .22, h: L.main.r * .13 };
 }
 
-// ---------- static layer ----------
+// ---------- gears (moving background) ----------
+function gearSprite(Rp, N, brass) {
+  const th = Rp * .13, Ro = Rp + th / 2, Rr = Rp - th / 2, size = Math.ceil(Ro * 2 + 6);
+  const cvs = document.createElement('canvas');
+  cvs.width = cvs.height = Math.ceil(size * dpr);
+  const c = cvs.getContext('2d');
+  c.scale(dpr, dpr); c.translate(size / 2, size / 2);
+  const step = TAU / N;
+  c.beginPath();
+  for (let i = 0; i < N; i++) {
+    const a = i * step;
+    const pts = [[a - step * .30, Rr], [a - step * .17, Ro], [a + step * .17, Ro], [a + step * .30, Rr]];
+    pts.forEach(([ang, r], j) => {
+      const x = Math.cos(ang) * r, y = Math.sin(ang) * r;
+      if (i === 0 && j === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    });
+    c.arc(0, 0, Rr, a + step * .30, a + step * .70);
+  }
+  c.closePath();
+  const g = c.createRadialGradient(0, 0, 0, 0, 0, Ro);
+  if (brass) { g.addColorStop(0, '#7a5f26'); g.addColorStop(.6, '#4d3b16'); g.addColorStop(1, '#2a200b'); }
+  else { g.addColorStop(0, '#3a414e'); g.addColorStop(.6, '#232831'); g.addColorStop(1, '#12151a'); }
+  c.fillStyle = g; c.fill();
+  c.lineWidth = 1.5; c.strokeStyle = brass ? 'rgba(255,220,140,.22)' : 'rgba(255,255,255,.14)'; c.stroke();
+  // lightening holes
+  if (Rp > 55) {
+    c.globalCompositeOperation = 'destination-out';
+    const holes = Rp > 120 ? 7 : 5;
+    for (let i = 0; i < holes; i++) {
+      const a = i * TAU / holes + .3;
+      c.beginPath(); c.arc(Math.cos(a) * Rp * .56, Math.sin(a) * Rp * .56, Rp * .17, 0, TAU); c.fill();
+    }
+    c.globalCompositeOperation = 'source-over';
+    c.lineWidth = 1.5; c.strokeStyle = 'rgba(0,0,0,.5)';
+    for (let i = 0; i < holes; i++) {
+      const a = i * TAU / holes + .3;
+      c.beginPath(); c.arc(Math.cos(a) * Rp * .56, Math.sin(a) * Rp * .56, Rp * .17, 0, TAU); c.stroke();
+    }
+  }
+  c.lineWidth = 2; c.strokeStyle = 'rgba(0,0,0,.45)';
+  c.beginPath(); c.arc(0, 0, Rr * .83, 0, TAU); c.stroke();
+  // hub
+  const hg = c.createRadialGradient(-Rp * .05, -Rp * .05, 0, 0, 0, Rp * .22);
+  hg.addColorStop(0, brass ? '#d9bb6a' : '#9aa1ad'); hg.addColorStop(1, brass ? '#4d3b16' : '#262a31');
+  c.fillStyle = hg; c.beginPath(); c.arc(0, 0, Rp * .2, 0, TAU); c.fill();
+  c.fillStyle = 'rgba(0,0,0,.55)'; c.beginPath(); c.arc(0, 0, Rp * .06, 0, TAU); c.fill();
+  return { cvs, size };
+}
+
+function buildGears() {
+  const vw = L.vw, X = L.X, gears = [];
+  const make = (x, y, N, m, brass, a0, w) => {
+    const Rp = N * m;
+    const s = gearSprite(Rp, N, brass);
+    const g = { x, y, N, Rp, spr: s, a0, w, step: TAU / N, brass, m };
+    gears.push(g); return g;
+  };
+  const link = (g1, N2, phiDeg, brass) => {
+    let phi = rad(phiDeg);
+    phi = g1.a0 + Math.round((phi - g1.a0) / g1.step) * g1.step;       // snap to a tooth of g1
+    const Rp2 = N2 * g1.m, d = g1.Rp + Rp2;
+    const g2 = make(g1.x + Math.cos(phi) * d, g1.y + Math.sin(phi) * d, N2, g1.m, brass,
+                    phi + Math.PI + Math.PI / N2, -g1.w * g1.N / N2);
+    return g2;
+  };
+  // chain 1 – left edge
+  const A = make(X(-.03), H * .47, 28, vw * .0100, false, .3, .14);
+  link(A, 14, -80, true);
+  // chain 2 – right edge (brass)
+  const C = make(X(1.03), H * .52, 26, vw * .0100, true, 1.1, -.15);
+  link(C, 12, 100, false);
+  // chain 3 – top-left corner
+  const E = make(X(.02), H * .045, 14, vw * .0095, false, 0, .26);
+  link(E, 10, 20, true);
+  // chain 4 – top-right corner
+  const Gx = make(X(.98), H * .05, 13, vw * .0095, true, 0, -.28);
+  link(Gx, 9, 160, false);
+  // chain 5 – big bottom wheel behind the drum
+  const I = make(X(.5), H * .975, 34, vw * .0105, false, 0, .08);
+  link(I, 16, -160, true);
+  link(I, 16, -20, true);
+  L.gears = gears;
+}
+
+function drawGears(c, t) {
+  for (const g of L.gears) {
+    const th = g.a0 + g.w * t;
+    c.save(); c.translate(g.x, g.y); c.rotate(th);
+    c.drawImage(g.spr.cvs, -g.spr.size / 2, -g.spr.size / 2, g.spr.size, g.spr.size);
+    c.restore();
+  }
+}
+
+// ---------- static drawing ----------
 function rivet(c, x, y, r) {
   const g = c.createRadialGradient(x - r * .3, y - r * .3, 0, x, y, r * 1.3);
   g.addColorStop(0, '#C9CED6'); g.addColorStop(1, '#2B2E34');
   c.fillStyle = g; c.beginPath(); c.arc(x, y, r, 0, TAU); c.fill();
 }
 
-function dial(c, g, majors, minors, labels, start, sweep, full, face, ink, caption, capY, labelR) {
-  // screws
+function guilloche(c, g) {
+  c.save();
+  c.beginPath(); c.arc(g.cx, g.cy, g.r * .85, 0, TAU); c.clip();
+  c.lineWidth = 1;
+  for (let i = 0; i < 180; i++) {
+    const a = i * TAU / 180;
+    c.strokeStyle = i % 2 ? 'rgba(255,255,255,.05)' : 'rgba(255,200,120,.045)';
+    c.beginPath(); c.moveTo(px(g, a, g.r * .22), py(g, a, g.r * .22)); c.lineTo(px(g, a, g.r * .85), py(g, a, g.r * .85)); c.stroke();
+  }
+  for (let r = .3; r < .84; r += .045) {
+    c.strokeStyle = 'rgba(255,255,255,.04)';
+    c.beginPath(); c.arc(g.cx, g.cy, g.r * r, 0, TAU); c.stroke();
+  }
+  c.lineWidth = 2; c.strokeStyle = 'rgba(214,178,94,.6)';
+  c.beginPath(); c.arc(g.cx, g.cy, g.r * .835, 0, TAU); c.stroke();
+  c.restore();
+}
+
+function dial(c, g, majors, minors, labels, start, sweep, full, face, ink, caption, capY, labelR, deco, screwR) {
+  const sr = screwR || 1.12;
   for (let i = 0; i < 4; i++) {
     const a = rad(45 + 90 * i);
-    rivet(c, px(g, a, g.r * 1.12), py(g, a, g.r * 1.12), g.r * .035);
+    rivet(c, px(g, a, g.r * sr), py(g, a, g.r * sr), g.r * .035);
   }
-  // bezel
   let bz;
   if (c.createConicGradient) {
     bz = c.createConicGradient(0, g.cx, g.cy);
@@ -96,12 +242,11 @@ function dial(c, g, majors, minors, labels, start, sweep, full, face, ink, capti
   c.lineWidth = g.r * .03; c.strokeStyle = '#000';
   c.beginPath(); c.arc(g.cx, g.cy, g.r * .855, 0, TAU); c.stroke();
 
-  // face
   const fg = c.createRadialGradient(g.cx - g.r * .2, g.cy - g.r * .25, 0, g.cx, g.cy, g.r);
   fg.addColorStop(0, face); fg.addColorStop(1, darken(face));
   c.fillStyle = fg; c.beginPath(); c.arc(g.cx, g.cy, g.r * .85, 0, TAU); c.fill();
+  if (deco) deco(c, g);
 
-  // ticks
   const total = majors * minors, steps = full ? total : total + 1;
   c.lineCap = 'butt';
   for (let i = 0; i < steps; i++) {
@@ -112,7 +257,6 @@ function dial(c, g, majors, minors, labels, start, sweep, full, face, ink, capti
     c.beginPath(); c.moveTo(px(g, a, r0), py(g, a, r0)); c.lineTo(px(g, a, r1), py(g, a, r1)); c.stroke();
   }
 
-  // labels
   const fs = g.r * .115;
   c.fillStyle = ink; c.textAlign = 'center'; c.textBaseline = 'alphabetic';
   c.font = `bold ${fs}px "Arial Narrow","Roboto Condensed",sans-serif`;
@@ -130,84 +274,109 @@ function dial(c, g, majors, minors, labels, start, sweep, full, face, ink, capti
 }
 
 function buildStatic() {
-  stat = document.createElement('canvas');
-  stat.width = Math.round(W * dpr); stat.height = Math.round(H * dpr);
-  const c = stat.getContext('2d');
-  c.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const X = L.X, ink = '#EDE8DA';
+  const X = L.X, ink = '#EDE8DA', vw = L.vw;
 
-  // panel
+  // ----- BACK layer: panel -----
+  let [bc, c] = mkCanvas();
   c.fillStyle = lin(c, 0, 0, 0, H, [[0, '#222831'], [.5, '#0F1216'], [1, '#1B1F26']]);
   c.fillRect(0, 0, W, H);
-
-  // scratches
   const rnd = mulberry(11);
   c.lineWidth = 1.5;
-  for (let i = 0; i < 140; i++) {
+  for (let i = 0; i < 160; i++) {
     c.strokeStyle = rnd() > .5 ? 'rgba(255,255,255,.07)' : 'rgba(0,0,0,.13)';
     const x = rnd() * W, y = rnd() * H;
     c.beginPath(); c.moveTo(x, y); c.lineTo(x + 20 + rnd() * 140, y + rnd() * 8 - 4); c.stroke();
   }
+  back = bc;
 
-  // seams
+  // ----- FRONT layer: everything that sits on top of the moving machinery -----
+  [bc, c] = mkCanvas();
+
+  // seams & rivets (drawn on the front so they stay crisp)
   [.31, .60, .805].forEach(f => {
     c.lineWidth = 3; c.strokeStyle = 'rgba(0,0,0,.8)';
     c.beginPath(); c.moveTo(0, H * f); c.lineTo(W, H * f); c.stroke();
     c.lineWidth = 2; c.strokeStyle = 'rgba(255,255,255,.13)';
     c.beginPath(); c.moveTo(0, H * f + 3); c.lineTo(W, H * f + 3); c.stroke();
   });
-
-  // rivets
-  [.04, .96].forEach(xf => [.04, .31, .60, .805, .965].forEach(yf => rivet(c, X(xf), H * yf, L.vw * .012)));
+  [.06, .94].forEach(xf => [.04, .31, .60, .805, .965].forEach(yf => rivet(c, X(xf), H * yf, vw * .012)));
 
   // gold indicator
-  c.fillStyle = lin(c, 0, H * .095, 0, H * .125, [[0, '#F3E0A6'], [.5, '#B58E3F'], [1, '#5F4519']]);
-  rr(c, X(.44), H * .095, L.vw * .12, H * .03, 10); c.fill();
+  const go = L.gold;
+  c.fillStyle = lin(c, 0, go.y, 0, go.y + go.h, [[0, '#F3E0A6'], [.5, '#B58E3F'], [1, '#5F4519']]);
+  rr(c, go.x, go.y, go.w, go.h, 10); c.fill();
 
   // dials
-  dial(c, L.main, 12, 5, ['12','1','2','3','4','5','','7','8','9','10','11'], -90, 360, true, '#16181C', ink, 'AERO CHRONO', -.30, .50);
-  dial(c, L.sub, 4, 15, ['0','15','30','45'], -90, 360, true, '#14161A', ink, null, 0, .55);
+  dial(c, L.main, 12, 5, ['12','1','2','','4','','','','8','9','10','11'], -90, 360, true, '#16181C', ink, 'AERO CHRONO', -.30, .50, guilloche, 1.20);
+  dial(c, L.sub, 4, 5, ['0','25','50','75'], -90, 360, true, '#14161A', ink, null, 0, .55);
   dial(c, L.tl, 10, 2, ['0','','20','','40','','60','','80','','100'], 135, 270, false, '#14161A', ink, 'BATT', .45, .58);
   dial(c, L.tr, 8, 3, ['0','3','6','9','12','15','18','21','24'], 135, 270, false, '#14161A', ink, 'HOURS', .45, .58);
-  dial(c, L.bl, 6, 5, ['0','10','20','30','40','50','60'], 135, 270, false, '#D99A2B', '#1A1206', 'MIN', .45, .58);
+  dial(c, L.bl, 6, 5, ['0','10','20','30','40','50','60'], 135, 270, false, '#D99A2B', '#1A1206', 'MIN / SEC', .45, .58);
   dial(c, L.br, 6, 1, ['S','M','T','W','T','F','S'], 135, 270, false, '#B22A22', '#F6E7DA', 'DAY', .45, .58);
 
-  // lamp housing
-  c.fillStyle = '#08090B'; rr(c, X(.43), H * .752, L.vw * .14, H * .026, 8); c.fill();
-  c.lineWidth = 5; c.strokeStyle = '#6C727B'; rr(c, X(.43), H * .752, L.vw * .14, H * .026, 8); c.stroke();
+  // date window frame
+  const dw = L.dateWin;
+  c.fillStyle = '#C9A24A'; rr(c, dw.x - 3, dw.y - 3, dw.w + 6, dw.h + 6, 4); c.fill();
+  c.fillStyle = '#0A0B0D'; rr(c, dw.x, dw.y, dw.w, dw.h, 3); c.fill();
 
-  // brass cylinder
-  const cl = X(.20), cw = L.vw * .60, ct = H * .835, ch = H * .07;
-  c.fillStyle = lin(c, 0, ct, 0, ct + ch, [[0, '#5F4519'], [.3, '#F3E0A6'], [.68, '#B58E3F'], [1, '#4F3A15']]);
-  rr(c, cl, ct, cw, ch, 26); c.fill();
-  c.lineWidth = 3; c.strokeStyle = 'rgba(0,0,0,.2)';
-  for (let i = 1; i <= 9; i++) {
-    const x = cl + cw * i / 10;
-    c.beginPath(); c.moveTo(x, ct + 6); c.lineTo(x, ct + ch - 6); c.stroke();
+  // radar scope housing
+  const sc = L.scope;
+  rivet(c, sc.cx - sc.r * 1.25, sc.cy, sc.r * .05); rivet(c, sc.cx + sc.r * 1.25, sc.cy, sc.r * .05);
+  c.lineWidth = sc.r * .16;
+  c.strokeStyle = lin(c, sc.cx - sc.r, sc.cy - sc.r, sc.cx + sc.r, sc.cy + sc.r, [[0, '#F3E0A6'], [.5, '#8A6A2C'], [1, '#E7CE8A']]);
+  c.beginPath(); c.arc(sc.cx, sc.cy, sc.r * 1.04, 0, TAU); c.stroke();
+  const sg = c.createRadialGradient(sc.cx, sc.cy, 0, sc.cx, sc.cy, sc.r);
+  sg.addColorStop(0, '#0b2a16'); sg.addColorStop(1, '#03100a');
+  c.fillStyle = sg; c.beginPath(); c.arc(sc.cx, sc.cy, sc.r * .96, 0, TAU); c.fill();
+  c.strokeStyle = 'rgba(90,255,140,.28)'; c.lineWidth = 1.2;
+  [.33, .66, .95].forEach(f => { c.beginPath(); c.arc(sc.cx, sc.cy, sc.r * f, 0, TAU); c.stroke(); });
+  for (let i = 0; i < 12; i++) {
+    const a = i * TAU / 12;
+    c.beginPath(); c.moveTo(px(sc, a, i % 3 ? sc.r * .86 : 0), py(sc, a, i % 3 ? sc.r * .86 : 0)); c.lineTo(px(sc, a, sc.r * .96), py(sc, a, sc.r * .96)); c.stroke();
   }
-  [cl - L.vw * .03, cl + cw - L.vw * .03].forEach(x0 => {
-    c.fillStyle = lin(c, 0, ct - 10, 0, ct + ch + 10, [[0, '#50555D'], [.5, '#D0D5DC'], [1, '#2B2E34']]);
-    rr(c, x0, ct - 10, L.vw * .06, ch + 20, 12); c.fill();
+  c.beginPath(); c.moveTo(sc.cx - sc.r * .96, sc.cy); c.lineTo(sc.cx + sc.r * .96, sc.cy);
+  c.moveTo(sc.cx, sc.cy - sc.r * .96); c.lineTo(sc.cx, sc.cy + sc.r * .96); c.stroke();
+
+  // turbine housing
+  const ro = L.rotor;
+  c.lineWidth = ro.r * .2;
+  c.strokeStyle = lin(c, ro.cx - ro.r, ro.cy - ro.r, ro.cx + ro.r, ro.cy + ro.r, [[0, '#D0D5DC'], [.5, '#3B3F46'], [1, '#9AA0A8']]);
+  c.beginPath(); c.arc(ro.cx, ro.cy, ro.r * 1.05, 0, TAU); c.stroke();
+  c.fillStyle = '#07080a'; c.beginPath(); c.arc(ro.cx, ro.cy, ro.r * .97, 0, TAU); c.fill();
+
+  // lamp housing
+  const lp = L.lamp;
+  c.fillStyle = '#08090B'; rr(c, lp.x - 8, lp.y - 8, lp.w + 16, lp.h + 16, 8); c.fill();
+  c.lineWidth = 5; c.strokeStyle = '#6C727B'; rr(c, lp.x - 8, lp.y - 8, lp.w + 16, lp.h + 16, 8); c.stroke();
+
+  // brass drum (base shading; stripes animate)
+  const cy = L.cyl;
+  c.fillStyle = lin(c, 0, cy.y, 0, cy.y + cy.h, [[0, '#5F4519'], [.3, '#F3E0A6'], [.68, '#B58E3F'], [1, '#4F3A15']]);
+  rr(c, cy.x, cy.y, cy.w, cy.h, 26); c.fill();
+  [cy.x - vw * .03, cy.x + cy.w - vw * .03].forEach(x0 => {
+    c.fillStyle = lin(c, 0, cy.y - 10, 0, cy.y + cy.h + 10, [[0, '#50555D'], [.5, '#D0D5DC'], [1, '#2B2E34']]);
+    rr(c, x0, cy.y - 10, vw * .06, cy.h + 20, 12); c.fill();
   });
 
-  // toggle switches
-  c.lineCap = 'round';
-  for (let i = 0; i < 8; i++) {
-    const x = X(.15 + .1 * i), y = H * .945, dx = (i % 2 ? 1 : -1) * L.vw * .012;
-    rivet(c, x, y, L.vw * .022);
-    c.lineWidth = L.vw * .012; c.strokeStyle = '#B9BEC6';
-    c.beginPath(); c.moveTo(x, y); c.lineTo(x + dx, y - L.vw * .045); c.stroke();
-    rivet(c, x + dx, y - L.vw * .045, L.vw * .011);
+  // switch bases, LED bezels
+  for (let i = 0; i < 8; i++) rivet(c, X(.15 + .1 * i), H * .945, vw * .022);
+  for (let i = 0; i < 7; i++) {
+    c.fillStyle = '#050607'; c.beginPath(); c.arc(X(.20 + .1 * i), H * .928, 10, 0, TAU); c.fill();
+    c.lineWidth = 2.5; c.strokeStyle = '#7B818B'; c.stroke();
   }
+  front = bc;
 
-  // vignette
+  // ----- vignette -----
+  [bc, c] = mkCanvas();
   const v = c.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * .7);
-  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(.55, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,.69)');
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(.55, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,.72)');
   c.fillStyle = v; c.fillRect(0, 0, W, H);
+  vig = bc;
 }
 
-// ---------- dynamic layer ----------
-const ang = v => 135 + 270 * Math.min(1, Math.max(0, v));
+// ---------- dynamic drawing ----------
+const ang = v => 135 + 270 * clamp01(v);
+const light = '#F2EEE2';
 
 function needle(c, g, deg, len, width, color, tail) {
   const l = g.r * len, t = g.r * tail;
@@ -228,80 +397,328 @@ function hub(c, g, r) {
   c.fillStyle = gr; c.beginPath(); c.arc(g.cx, g.cy, r, 0, TAU); c.fill();
 }
 
+// polished dauphine hand with glowing lume strip
+function leaf(c, g, deg, len, width, tail, lume) {
+  const l = g.r * len, t = g.r * tail, w = width;
+  const shape = () => {
+    c.beginPath();
+    c.moveTo(-t, -w * .32); c.lineTo(l * .14, -w * .5); c.lineTo(l, 0); c.lineTo(l * .14, w * .5); c.lineTo(-t, w * .32);
+    c.closePath();
+  };
+  c.save(); c.translate(g.cx + g.r * .03, g.cy + g.r * .045); c.rotate(rad(deg));
+  c.fillStyle = 'rgba(0,0,0,.45)'; shape(); c.fill(); c.restore();
+  c.save(); c.translate(g.cx, g.cy); c.rotate(rad(deg));
+  c.fillStyle = lin(c, 0, -w / 2, 0, w / 2, [[0, '#8d939c'], [.5, '#ffffff'], [1, '#5f656e']]);
+  shape(); c.fill();
+  c.lineWidth = 1.2; c.strokeStyle = 'rgba(0,0,0,.5)'; c.stroke();
+  c.beginPath();
+  c.moveTo(l * .14, -w * .2); c.lineTo(l * .88, -w * .035); c.lineTo(l * .88, w * .035); c.lineTo(l * .14, w * .2); c.closePath();
+  c.fillStyle = `rgba(170,255,190,${lume})`; c.fill();
+  c.lineWidth = 4; c.strokeStyle = `rgba(110,255,160,${lume * .22})`; c.stroke();
+  c.restore();
+}
+
+function chronoHand(c, g, deg) {
+  const r = g.r;
+  c.save(); c.translate(g.cx + r * .03, g.cy + r * .045); c.rotate(rad(deg));
+  c.strokeStyle = 'rgba(0,0,0,.4)'; c.lineWidth = r * .016; c.lineCap = 'round';
+  c.beginPath(); c.moveTo(-r * .22, 0); c.lineTo(r * .82, 0); c.stroke(); c.restore();
+  c.save(); c.translate(g.cx, g.cy); c.rotate(rad(deg));
+  c.strokeStyle = '#FF4F1A'; c.lineWidth = r * .016; c.lineCap = 'round';
+  c.beginPath(); c.moveTo(-r * .22, 0); c.lineTo(r * .82, 0); c.stroke();
+  c.fillStyle = '#FF4F1A';
+  c.beginPath(); c.arc(-r * .16, 0, r * .035, 0, TAU); c.fill();
+  c.lineWidth = r * .012; c.strokeStyle = '#FF4F1A';
+  c.beginPath(); c.arc(r * .62, 0, r * .032, 0, TAU); c.stroke();
+  c.restore();
+}
+
+function rotatingBezel(c, g, rot) {
+  const r = g.r * 1.055, w = g.r * .09;
+  c.lineWidth = w; c.strokeStyle = '#14171c';
+  c.beginPath(); c.arc(g.cx, g.cy, r, 0, TAU); c.stroke();
+  c.lineWidth = 2; c.strokeStyle = 'rgba(214,178,94,.85)';
+  c.beginPath(); c.arc(g.cx, g.cy, r + w / 2, 0, TAU); c.stroke();
+  c.beginPath(); c.arc(g.cx, g.cy, r - w / 2, 0, TAU); c.stroke();
+  c.strokeStyle = '#d8c27a';
+  for (let i = 0; i < 60; i++) {
+    const a = rot + i * TAU / 60, len = w * (i % 5 === 0 ? .55 : .28);
+    c.lineWidth = i % 5 === 0 ? 2.2 : 1.2;
+    c.beginPath(); c.moveTo(px(g, a, r + w / 2 - 1), py(g, a, r + w / 2 - 1)); c.lineTo(px(g, a, r + w / 2 - 1 - len), py(g, a, r + w / 2 - 1 - len)); c.stroke();
+  }
+  c.fillStyle = '#d8c27a'; c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.font = `bold ${w * .42}px "Arial Narrow","Roboto Condensed",sans-serif`;
+  for (let i = 1; i < 6; i++) {
+    const a = rot + i * TAU / 6;
+    c.save(); c.translate(px(g, a, r - w * .1), py(g, a, r - w * .1)); c.rotate(a + Math.PI / 2);
+    c.fillText(String(i * 10), 0, 0); c.restore();
+  }
+  // orange pip
+  const a0 = rot;
+  c.fillStyle = '#FF7A1A';
+  c.beginPath();
+  c.moveTo(px(g, a0, r + w * .45), py(g, a0, r + w * .45));
+  c.lineTo(px(g, a0 - .035, r - w * .35), py(g, a0 - .035, r - w * .35));
+  c.lineTo(px(g, a0 + .035, r - w * .35), py(g, a0 + .035, r - w * .35));
+  c.closePath(); c.fill();
+}
+
+// switches, LEDs, particles
+const sw = Array.from({ length: 8 }, (_, i) => ({ s: i % 2 ? 1 : -1, cur: i % 2 ? 1 : -1, next: 1 + i * .7 }));
+const ledCols = ['#4BE05A', '#FFB02E', '#FF3B30', '#4BE05A', '#FFB02E', '#4BE05A', '#FF3B30'];
+const ledF = [1.3, .7, 2.1, .9, 1.7, .5, 3.1];
+const rndP = mulberry(5);
+const parts = Array.from({ length: 34 }, () => ({ x: rndP(), y: rndP(), vy: .01 + rndP() * .03, ph: rndP() * 6.28, sz: .8 + rndP() * 1.8 }));
+
+let last = 0;
 function frame(now) {
   requestAnimationFrame(frame);
-  if (!stat) return;
+  if (!back) return;
   const t = now / 1000;
-  gx += (tx - gx) * .08; gy += (ty - gy) * .08;
+  const dt = Math.min(.05, last ? (now - last) / 1000 : .016); last = now;
 
   const d = new Date();
-  const sec = d.getSeconds() + d.getMilliseconds() / 1000;
+  const ms = d.getMilliseconds();
+  const sec = d.getSeconds() + ms / 1000;
   const min = d.getMinutes() + sec / 60;
   const hrs = d.getHours() + min / 60;
   const dow = d.getDay();
-  const jit = n => Math.sin(t * 3.1 + n) * .35 + Math.sin(t * 7.3 + n * 2) * .2;
-  const { main, sub, tl, tr, bl, br } = L;
-  const light = '#F2EEE2';
 
+  gx += (tx - gx) * .08; gy += (ty - gy) * .08;
+  const { main, sub, tl, tr, bl, br, scope, rotor, cyl } = L;
+
+  // --- update needle physics ---
+  const tw = (k, s, amt) => { if (t > twitchAt[k]) { s.v += (Math.random() - .5) * amt; twitchAt[k] = t + 2 + Math.random() * 4; } };
+  tw('tl', SP.tl, .5); tw('tr', SP.tr, .5); tw('bl', SP.bl, .45); tw('br', SP.br, .5);
+  if (t > brbNext) { brbTarget = .12 + Math.random() * .8; brbNext = t + 1.2 + Math.random() * 3; }
+  const v = {
+    tl:  SP.tl.step(dt, battery + wob(t, 1) * .012),
+    tlb: SP.tlb.step(dt, .5 + .45 * Math.sin(t * .5)),
+    tr:  SP.tr.step(dt, hrs / 24 + wob(t, 2) * .012),
+    trb: SP.trb.step(dt, .5 + .4 * Math.sin(t * 1.7) * Math.sin(t * .37)),
+    bl:  SP.bl.step(dt, min / 60 + wob(t, 3) * .01),
+    blb: SP.blb.step(dt, (Math.floor(sec) % 60) / 60),
+    br:  SP.br.step(dt, dow / 6 + wob(t, 4) * .012),
+    brb: SP.brb.step(dt, brbTarget)
+  };
+
+  // switches
+  sw.forEach(s => {
+    if (t > s.next) { s.s = -s.s; s.next = t + 1.5 + Math.random() * 6; }
+    s.cur += (s.s - s.cur) * (1 - Math.exp(-dt * 12));
+  });
+
+  // ---- compose ----
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
 
-  // static layer (deep)
-  ctx.save();
-  ctx.translate(gx * W * .02, gy * H * .012);
-  ctx.translate(W / 2, H / 2); ctx.scale(1.05, 1.05); ctx.translate(-W / 2, -H / 2);
-  ctx.drawImage(stat, 0, 0, W, H);
-  ctx.restore();
+  const layer = (scale, ax, ay, fn) => {
+    ctx.save(); ctx.translate(ax, ay);
+    ctx.translate(W / 2, H / 2); ctx.scale(scale, scale); ctx.translate(-W / 2, -H / 2);
+    fn(); ctx.restore();
+  };
 
-  // dynamic layer (closer)
-  ctx.save();
-  ctx.translate(gx * W * .035, gy * H * .02);
-  ctx.translate(W / 2, H / 2); ctx.scale(1.05, 1.05); ctx.translate(-W / 2, -H / 2);
+  // 1. back panel
+  layer(1.10, gx * W * .012, gy * H * .008, () => ctx.drawImage(back, 0, 0, W, H));
+  // 2. moving gears
+  layer(1.10, gx * W * .02, gy * H * .013, () => drawGears(ctx, t));
 
-  // battery arc
-  const ar = main.r * .665, low = battery < .2 && !charging;
-  ctx.lineCap = 'butt'; ctx.lineWidth = main.r * .045; ctx.strokeStyle = 'rgba(255,255,255,.15)';
-  ctx.beginPath(); ctx.arc(main.cx, main.cy, ar, rad(135), rad(405)); ctx.stroke();
-  const a1 = rad(135 + 270 * battery);
-  ctx.lineCap = 'round';
-  ctx.lineWidth = main.r * .10; ctx.strokeStyle = low ? 'rgba(229,51,45,.33)' : 'rgba(255,122,26,.33)';
-  ctx.beginPath(); ctx.arc(main.cx, main.cy, ar, rad(135), a1); ctx.stroke();
-  ctx.lineWidth = main.r * .045; ctx.strokeStyle = low ? '#E5332D' : '#FF8A1F';
-  ctx.beginPath(); ctx.arc(main.cx, main.cy, ar, rad(135), a1); ctx.stroke();
+  // 3. halo + front static
+  layer(1.04, gx * W * .028, gy * H * .017, () => {
+    const pulse = .5 + .5 * Math.sin(t * 1.4);
+    const low = battery < .2 && !charging;
+    const hg = ctx.createRadialGradient(main.cx, main.cy, main.r * .8, main.cx, main.cy, main.r * 1.7);
+    hg.addColorStop(0, low ? `rgba(229,51,45,${.22 + .1 * pulse})` : `rgba(255,122,26,${.2 + .1 * pulse})`);
+    hg.addColorStop(1, 'rgba(255,122,26,0)');
+    ctx.fillStyle = hg; ctx.beginPath(); ctx.arc(main.cx, main.cy, main.r * 1.7, 0, TAU); ctx.fill();
+    ctx.drawImage(front, 0, 0, W, H);
+  });
 
-  // seconds sub-dial
-  needle(ctx, sub, sec / 60 * 360 - 90, .85, sub.r * .07, '#FF8A1F', .2);
-  hub(ctx, sub, sub.r * .10);
+  // 4. dynamic layer
+  layer(1.04, gx * W * .04, gy * H * .022, () => {
+    const c = ctx;
+    const vw = L.vw;
 
-  // main hands
-  needle(ctx, main, (hrs % 12) / 12 * 360 - 90, .48, main.r * .07, light, .10);
-  needle(ctx, main, min / 60 * 360 - 90, .78, main.r * .045, light, .14);
-  hub(ctx, main, main.r * .06);
+    // --- brass drum rolling ---
+    c.save(); rr(c, cyl.x, cyl.y, cyl.w, cyl.h, 26); c.clip();
+    for (let i = 0; i < 14; i++) {
+      const th = t * .9 + i * TAU / 14, cs = Math.cos(th);
+      if (cs <= 0) continue;
+      const y = cyl.y + cyl.h / 2 + Math.sin(th) * cyl.h * .5;
+      c.strokeStyle = `rgba(0,0,0,${.32 * cs})`; c.lineWidth = 1 + 2.2 * cs;
+      c.beginPath(); c.moveTo(cyl.x, y); c.lineTo(cyl.x + cyl.w, y); c.stroke();
+      c.strokeStyle = `rgba(255,240,190,${.22 * cs})`; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(cyl.x, y + 3); c.lineTo(cyl.x + cyl.w, y + 3); c.stroke();
+    }
+    c.restore();
 
-  // small gauges
-  needle(ctx, tl, ang(battery) + jit(1), .78, tl.r * .07, light, .15); hub(ctx, tl, tl.r * .10);
-  needle(ctx, tr, ang(hrs / 24) + jit(2), .78, tr.r * .07, light, .15); hub(ctx, tr, tr.r * .10);
-  needle(ctx, bl, ang(min / 60) + jit(3), .78, bl.r * .07, '#1A1206', .15); hub(ctx, bl, bl.r * .10);
-  needle(ctx, br, ang(dow / 6) + jit(4), .78, br.r * .07, '#F6E7DA', .15); hub(ctx, br, br.r * .10);
+    // --- pistons ---
+    const rodH = cyl.h * .34, rodY = cyl.y + cyl.h / 2 - rodH / 2;
+    const extL = vw * (.04 + .03 * Math.sin(t * 2.1)), extR = vw * (.04 + .03 * Math.cos(t * 2.1));
+    const rod = (x0, x1) => {
+      c.fillStyle = lin(c, 0, rodY, 0, rodY + rodH, [[0, '#6A7079'], [.4, '#F0F3F6'], [1, '#3A3E45']]);
+      c.fillRect(Math.min(x0, x1), rodY, Math.abs(x1 - x0), rodH);
+    };
+    const lc = cyl.x - vw * .03, rc = cyl.x + cyl.w + vw * .03;
+    rod(lc + 4, lc - extL); rod(rc - 4, rc + extR);
+    rivet(c, lc - extL, rodY + rodH / 2, rodH * .75); rivet(c, rc + extR, rodY + rodH / 2, rodH * .75);
 
-  // status lamp
-  const on = charging ? .55 + .45 * Math.sin(t * 4) : 1;
-  const lc = charging ? '#FFB02E' : '#8BE04A';
-  const lx = L.X(.44), lw = L.vw * .12, ly = H * .7565, lh = H * .017;
-  ctx.globalAlpha = .2 * on; ctx.fillStyle = lc; rr(ctx, lx - 14, ly - 14, lw + 28, lh + 28, 18); ctx.fill();
-  ctx.globalAlpha = on; rr(ctx, lx, ly, lw, lh, 6); ctx.fill();
-  ctx.globalAlpha = 1;
+    // --- switches ---
+    c.lineCap = 'round';
+    sw.forEach((s, i) => {
+      const x = L.X(.15 + .1 * i), y = H * .945, dx = s.cur * vw * .012, dy = vw * .045 * (.85 + .15 * Math.abs(s.cur));
+      c.lineWidth = vw * .012; c.strokeStyle = '#B9BEC6';
+      c.beginPath(); c.moveTo(x, y); c.lineTo(x + dx, y - dy); c.stroke();
+      rivet(c, x + dx, y - dy, vw * .011);
+    });
 
-  // moving glass glare
-  ctx.save();
-  ctx.beginPath(); ctx.arc(main.cx, main.cy, main.r * .85, 0, TAU); ctx.clip();
-  const off = gx * main.r * .8;
-  ctx.fillStyle = lin(ctx, main.cx - main.r + off, main.cy - main.r, main.cx + off, main.cy + main.r * .2,
-    [[0, 'rgba(255,255,255,.22)'], [1, 'rgba(255,255,255,0)']]);
-  ctx.fillRect(main.cx - main.r, main.cy - main.r, main.r * 2, main.r * 2);
-  ctx.restore();
+    // --- annunciator LEDs ---
+    ledCols.forEach((col, i) => {
+      const x = L.X(.20 + .1 * i), y = H * .928;
+      const on = Math.sin(t * ledF[i] * 2 + i * 1.7) > (i % 3 === 0 ? -.2 : .35);
+      c.globalAlpha = on ? 1 : .15; c.fillStyle = col;
+      c.beginPath(); c.arc(x, y, 7, 0, TAU); c.fill();
+      if (on) { c.globalAlpha = .25; c.beginPath(); c.arc(x, y, 15, 0, TAU); c.fill(); }
+    });
+    c.globalAlpha = 1;
 
-  ctx.restore();
+    // --- status lamp ---
+    const lp = L.lamp, lon = charging ? .55 + .45 * Math.sin(t * 4) : 1;
+    const lcol = charging ? '#FFB02E' : '#8BE04A';
+    c.fillStyle = lcol;
+    c.globalAlpha = .2 * lon; rr(c, lp.x - 14, lp.y - 14, lp.w + 28, lp.h + 28, 18); c.fill();
+    c.globalAlpha = lon; rr(c, lp.x, lp.y, lp.w, lp.h, 6); c.fill();
+    c.globalAlpha = 1;
+
+    // --- radar sweep ---
+    c.save();
+    c.beginPath(); c.arc(scope.cx, scope.cy, scope.r * .96, 0, TAU); c.clip();
+    const sa = t * 2.4;
+    for (let i = 0; i < 26; i++) {
+      c.fillStyle = `rgba(80,255,140,${.30 * (1 - i / 26)})`;
+      c.beginPath(); c.moveTo(scope.cx, scope.cy);
+      c.arc(scope.cx, scope.cy, scope.r * .96, sa - (i + 1) * .045, sa - i * .045); c.closePath(); c.fill();
+    }
+    c.strokeStyle = 'rgba(160,255,190,.9)'; c.lineWidth = 1.6;
+    c.beginPath(); c.moveTo(scope.cx, scope.cy); c.lineTo(px(scope, sa, scope.r * .96), py(scope, sa, scope.r * .96)); c.stroke();
+    for (let i = 0; i < 5; i++) {
+      const ba = (i * 1.37 + 0.4 + Math.sin(t * .13 + i) * .25), br2 = scope.r * (.25 + .17 * i * .9 + .06 * Math.sin(t * .3 + i));
+      let df = (sa - ba) % TAU; if (df < 0) df += TAU;
+      const al = Math.max(0, 1 - df / 4.2);
+      c.fillStyle = `rgba(200,255,215,${al})`;
+      c.beginPath(); c.arc(px(scope, ba, br2), py(scope, ba, br2), scope.r * .045, 0, TAU); c.fill();
+    }
+    c.restore();
+
+    // --- turbine rotor ---
+    const spin = t * 7 + 2.2 * Math.sin(t * .6) * 3;
+    c.save(); c.beginPath(); c.arc(rotor.cx, rotor.cy, rotor.r * .95, 0, TAU); c.clip();
+    c.fillStyle = 'rgba(120,130,145,.10)'; c.beginPath(); c.arc(rotor.cx, rotor.cy, rotor.r * .95, 0, TAU); c.fill();
+    c.translate(rotor.cx, rotor.cy); c.rotate(spin);
+    for (let i = 0; i < 7; i++) {
+      c.rotate(TAU / 7);
+      c.fillStyle = lin(c, 0, 0, rotor.r, 0, [[0, '#8a909a'], [1, '#c9ced6']]);
+      c.beginPath(); c.moveTo(rotor.r * .12, -rotor.r * .06);
+      c.quadraticCurveTo(rotor.r * .6, -rotor.r * .34, rotor.r * .94, -rotor.r * .10);
+      c.lineTo(rotor.r * .94, rotor.r * .05);
+      c.quadraticCurveTo(rotor.r * .55, -rotor.r * .12, rotor.r * .12, rotor.r * .08);
+      c.closePath(); c.fill();
+    }
+    c.restore();
+    hub(c, rotor, rotor.r * .16);
+
+    // --- rotating bezel on main dial ---
+    rotatingBezel(c, main, t * rad(2.4) + gx * .45);
+
+    // --- lume markers chase the seconds hand ---
+    const secDeg = sec / 60 * 360 - 90;
+    for (let i = 0; i < 12; i++) {
+      const a = rad(-90 + i * 30);
+      let df = Math.abs(((secDeg - (-90 + i * 30)) % 360 + 540) % 360 - 180);
+      df = 180 - df;                                    // 0 when hand is on the marker
+      const gl = Math.exp(-df / 22), base = .18 + .12 * Math.sin(t * 2 - i * .5);
+      const al = Math.min(1, base + gl * .8);
+      const rx = px(main, a, main.r * .755), ry = py(main, a, main.r * .755);
+      c.fillStyle = `rgba(120,255,170,${al * .25})`; c.beginPath(); c.arc(rx, ry, main.r * .05, 0, TAU); c.fill();
+      c.fillStyle = `rgba(190,255,205,${al})`; c.beginPath(); c.arc(rx, ry, main.r * .017, 0, TAU); c.fill();
+    }
+
+    // --- date window ---
+    const dw = L.dateWin;
+    c.fillStyle = '#F5F1E4'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.font = `bold ${dw.h * .78}px "Arial Narrow","Roboto Condensed",sans-serif`;
+    c.fillText(String(d.getDate()), dw.x + dw.w / 2, dw.y + dw.h / 2 + 1);
+
+    // --- battery arc ---
+    const ar = main.r * .665, low = battery < .2 && !charging, a1 = rad(135 + 270 * battery);
+    c.lineCap = 'butt'; c.lineWidth = main.r * .045; c.strokeStyle = 'rgba(255,255,255,.15)';
+    c.beginPath(); c.arc(main.cx, main.cy, ar, rad(135), rad(405)); c.stroke();
+    c.lineCap = 'round';
+    c.lineWidth = main.r * .10; c.strokeStyle = low ? 'rgba(229,51,45,.33)' : 'rgba(255,122,26,.33)';
+    c.beginPath(); c.arc(main.cx, main.cy, ar, rad(135), a1); c.stroke();
+    c.lineWidth = main.r * .045; c.strokeStyle = low ? '#E5332D' : '#FF8A1F';
+    c.beginPath(); c.arc(main.cx, main.cy, ar, rad(135), a1); c.stroke();
+    if (charging) {   // travelling energy pulse along the arc
+      const pa = rad(135) + (a1 - rad(135)) * ((t * .6) % 1);
+      c.fillStyle = 'rgba(255,240,200,.9)'; c.beginPath(); c.arc(px(main, pa, ar), py(main, pa, ar), main.r * .03, 0, TAU); c.fill();
+    }
+
+    // --- fast hundredths sub-dial ---
+    needle(c, sub, ms / 1000 * 360 - 90, .85, sub.r * .07, '#FF8A1F', .2);
+    hub(c, sub, sub.r * .10);
+
+    // --- main hands ---
+    const lume = .55 + .25 * Math.sin(t * 1.6);
+    leaf(c, main, (hrs % 12) / 12 * 360 - 90, .50, main.r * .085, .10, lume);
+    leaf(c, main, min / 60 * 360 - 90, .78, main.r * .06, .14, lume);
+    chronoHand(c, main, secDeg);
+    hub(c, main, main.r * .055);
+    c.fillStyle = '#FF4F1A'; c.beginPath(); c.arc(main.cx, main.cy, main.r * .02, 0, TAU); c.fill();
+
+    // --- small gauges: main needle + live secondary needle ---
+    needle(c, tl, ang(v.tl), .78, tl.r * .07, light, .15);
+    needle(c, tl, ang(v.tlb), .70, tl.r * .03, '#FF5A3C', .22);
+    hub(c, tl, tl.r * .10);
+    needle(c, tr, ang(v.tr), .78, tr.r * .07, light, .15);
+    needle(c, tr, ang(v.trb), .70, tr.r * .03, '#FFB02E', .22);
+    hub(c, tr, tr.r * .10);
+    needle(c, bl, ang(v.bl), .78, bl.r * .07, '#1A1206', .15);
+    needle(c, bl, ang(v.blb), .72, bl.r * .03, '#C0180F', .22);
+    hub(c, bl, bl.r * .10);
+    needle(c, br, ang(v.br), .78, br.r * .07, '#F6E7DA', .15);
+    needle(c, br, ang(v.brb), .70, br.r * .03, '#FFD34D', .22);
+    hub(c, br, br.r * .10);
+
+    // --- embers / dust ---
+    c.globalCompositeOperation = 'lighter';
+    parts.forEach(p => {
+      p.y -= p.vy * dt; if (p.y < -.02) { p.y = 1.02; p.x = Math.random(); }
+      const x = L.X(p.x + Math.sin(t * .6 + p.ph) * .015), y = H * p.y;
+      c.fillStyle = `rgba(255,170,90,${.18 + .14 * Math.sin(t * 2 + p.ph)})`;
+      c.beginPath(); c.arc(x, y, p.sz * (L.vw / 540), 0, TAU); c.fill();
+    });
+    c.globalCompositeOperation = 'source-over';
+
+    // --- glass: tilt glare + periodic sheen sweep ---
+    c.save();
+    c.beginPath(); c.arc(main.cx, main.cy, main.r * .85, 0, TAU); c.clip();
+    const off = gx * main.r * .8;
+    c.fillStyle = lin(c, main.cx - main.r + off, main.cy - main.r, main.cx + off, main.cy + main.r * .2,
+      [[0, 'rgba(255,255,255,.22)'], [1, 'rgba(255,255,255,0)']]);
+    c.fillRect(main.cx - main.r, main.cy - main.r, main.r * 2, main.r * 2);
+    const cyc = (t % 7) / 1.3;
+    if (cyc < 1) {
+      const sx = main.cx - main.r * 1.4 + main.r * 2.8 * cyc;
+      c.save(); c.translate(sx, main.cy); c.rotate(rad(25));
+      c.fillStyle = lin(c, -main.r * .18, 0, main.r * .18, 0, [[0, 'rgba(255,255,255,0)'], [.5, 'rgba(255,255,255,.28)'], [1, 'rgba(255,255,255,0)']]);
+      c.fillRect(-main.r * .18, -main.r * 1.6, main.r * .36, main.r * 3.2);
+      c.restore();
+    }
+    c.restore();
+  });
+
+  // 5. vignette
+  ctx.drawImage(vig, 0, 0, W, H);
 }
 
 // ---------- sizing ----------
@@ -309,12 +726,12 @@ function resize() {
   dpr = Math.min(window.devicePixelRatio || 1, 3);
   W = window.innerWidth; H = window.innerHeight;
   cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
-  layout(); buildStatic();
+  layout(); buildGears(); buildStatic();
 }
 window.addEventListener('resize', resize);
 window.addEventListener('orientationchange', () => setTimeout(resize, 200));
 
-// ---------- tilt (motion sensor, pointer fallback) ----------
+// ---------- tilt ----------
 let motionSeen = false;
 window.addEventListener('devicemotion', e => {
   const a = e.accelerationIncludingGravity;
@@ -351,7 +768,6 @@ setTimeout(() => hint.classList.remove('show'), 5000);
 
 document.addEventListener('click', async () => {
   hint.classList.remove('show');
-  // iOS motion permission
   if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
     try { await DeviceMotionEvent.requestPermission(); } catch (e) {}
   }
