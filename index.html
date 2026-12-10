@@ -24,7 +24,7 @@
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hint">Tap to engage fullscreen &amp; keep the boiler lit</div>
+<div id="hint">Tap for fullscreen · the screen stays awake</div>
 
 <script>
 (() => {
@@ -36,6 +36,10 @@ const TAU = Math.PI * 2;
 const rad = d => d * Math.PI / 180;
 const F = '"Palatino Linotype","Book Antiqua",Palatino,Georgia,"Times New Roman",serif';
 const FN = '"Segoe UI","Helvetica Neue",Arial,sans-serif';
+let bake = false, grainPat = null;
+let SHX = .03, SHY = .04;                       // live shadow offset (moves with tilt)
+const DIM_AFTER = 90, DIM_LEVEL = .35, NIGHT_LEVEL = .6, NIGHT_START = 22, NIGHT_END = 6;
+let dimA = 0, wasDim = false, lastTouch = 0;
 
 let W = 0, H = 0, dpr = 1;
 let back = null, front = null, vig = null;
@@ -55,6 +59,59 @@ function rr(c, x, y, w, h, r) {
   c.arcTo(x, y, x + w, y, r);
   c.closePath();
 }
+
+// ---------- lighting helpers (light comes from the top-left) ----------
+const LDX = .6, LDY = .8;
+function rrp(c, x, y, w, h, r) {
+  c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath();
+}
+const circ = (cx, cy, r) => c => { c.moveTo(cx + r, cy); c.arc(cx, cy, r, 0, TAU); };
+const rect = (x, y, w, h, r) => c => rrp(c, x, y, w, h, r);
+function dropShadow(c, S, d, a) {            // raised object: shadow falls lower-right
+  c.save();
+  c.shadowColor = `rgba(0,0,0,${a})`; c.shadowBlur = d * 1.6 * dpr;
+  c.shadowOffsetX = d * LDX * dpr; c.shadowOffsetY = d * LDY * dpr;
+  c.fillStyle = '#000'; c.beginPath(); S(c); c.fill();
+  c.restore();
+}
+function innerShadow(c, S, d, a) {           // sunken object: shadow inside along top/left edges
+  c.save();
+  c.beginPath(); S(c); c.clip();
+  c.shadowColor = `rgba(0,0,0,${a})`; c.shadowBlur = d * 2 * dpr;
+  c.shadowOffsetX = d * LDX * dpr; c.shadowOffsetY = d * LDY * dpr;
+  c.fillStyle = '#000'; c.beginPath(); c.rect(-W, -H, W * 3, H * 3); S(c); c.fill('evenodd');
+  c.restore();
+}
+function bevel(c, S, bb, w, hi, lo) {        // lit top-left edge, dark bottom-right edge
+  c.save();
+  c.beginPath(); S(c); c.clip();
+  c.lineWidth = w * 2;
+  c.strokeStyle = lin(c, bb.x, bb.y, bb.x + bb.w, bb.y + bb.h,
+    [[0, `rgba(255,244,214,${hi})`], [.42, 'rgba(255,244,214,0)'], [.58, 'rgba(0,0,0,0)'], [1, `rgba(0,0,0,${lo})`]]);
+  c.beginPath(); S(c); c.stroke();
+  c.restore();
+}
+function makeGrain() {
+  const g = document.createElement('canvas'); g.width = g.height = 128;
+  const x = g.getContext('2d'), id = x.createImageData(128, 128), r = mulberry(3);
+  for (let i = 0; i < id.data.length; i += 4) {
+    const v = r() > .5 ? 255 : 0;
+    id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = (r() * 255) | 0;
+  }
+  x.putImageData(id, 0, 0);
+  return ctx.createPattern(g, 'repeat');
+}
+function shadowSprite(Ro) {
+  const size = Math.ceil(Ro * 2.7), cvs = document.createElement('canvas');
+  cvs.width = cvs.height = Math.ceil(size * dpr);
+  const c = cvs.getContext('2d'); c.scale(dpr, dpr);
+  const g = c.createRadialGradient(size / 2, size / 2, Ro * .8, size / 2, size / 2, Ro * 1.25);
+  g.addColorStop(0, 'rgba(0,0,0,.55)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+  c.fillStyle = g; c.fillRect(0, 0, size, size);
+  return { cvs, size };
+}
+
 function mulberry(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 function lin(c, x0, y0, x1, y1, stops) { const g = c.createLinearGradient(x0, y0, x1, y1); stops.forEach(([o, col]) => g.addColorStop(o, col)); return g; }
 const px = (g, a, r) => g.cx + Math.cos(a) * r;
@@ -80,9 +137,17 @@ function brassStroke(c, g) {
   return lin(c, g.cx - g.r, g.cy - g.r, g.cx + g.r, g.cy + g.r, [[0, '#FFF0B8'], [.5, '#7A561A'], [1, '#D9B25E']]);
 }
 function rivet(c, x, y, r) {
+  if (bake) {
+    c.save();
+    c.shadowColor = 'rgba(0,0,0,.65)'; c.shadowBlur = r * .9 * dpr;
+    c.shadowOffsetX = r * .55 * dpr; c.shadowOffsetY = r * .75 * dpr;
+    c.fillStyle = '#000'; c.beginPath(); c.arc(x, y, r, 0, TAU); c.fill();
+    c.restore();
+  }
   const g = c.createRadialGradient(x - r * .3, y - r * .3, 0, x, y, r * 1.3);
   g.addColorStop(0, '#F8E6A8'); g.addColorStop(.55, '#B38A36'); g.addColorStop(1, '#3E2A0C');
   c.fillStyle = g; c.beginPath(); c.arc(x, y, r, 0, TAU); c.fill();
+  c.fillStyle = 'rgba(255,255,240,.55)'; c.beginPath(); c.arc(x - r * .35, y - r * .35, r * .22, 0, TAU); c.fill();
 }
 
 // ---------- spring-damped needles ----------
@@ -99,8 +164,7 @@ const SP = {
   tl: new Spring(45, 7),  tlb: new Spring(22, 3.5),
   tr: new Spring(60, 8),  trb: new Spring(90, 4.5),
   bl: new Spring(50, 7),  blb: new Spring(240, 13),
-  br: new Spring(45, 7),  brb: new Spring(30, 5),
-  psi: new Spring(70, 6)
+  br: new Spring(45, 7),  brb: new Spring(30, 5)
 };
 const twitchAt = { tl: 0, tr: 0, bl: 0, br: 0 };
 let brbTarget = .5, brbNext = 0;
@@ -123,11 +187,13 @@ function layout() {
   L.plate = { x: X(.31), y: H * .222, w: vw * .38, h: H * .022 };
 
   // nixie clock housing
-  const nx = { x: X(.12), y: H * .038, w: vw * .76, h: H * .062 };
-  L.nix = nx;
-  const th = nx.h * .80;
-  const tw = Math.min(nx.w * .94 / 7.4, th * .62);
+  const nh = H * .062, th = nh * .84;
+  let tw = th * .70;
+  if (tw * 7.4 > vw * .80) tw = vw * .80 / 7.4;
   const total = tw * 7.4;
+  const nx = { w: total + tw * 1.1, h: nh, y: H * .038 };
+  nx.x = X(.5) - nx.w / 2;
+  L.nix = nx;
   let sx = nx.x + (nx.w - total) / 2;
   const ty0 = nx.y + (nx.h - th) / 2;
   L.tubes = []; L.colon = [];
@@ -136,17 +202,12 @@ function layout() {
     if (p < 2) { L.colon.push({ x: sx + tw * .275, y1: ty0 + th * .36, y2: ty0 + th * .62, r: tw * .09 }); sx += tw * .55; }
   }
 
-  // steam engine (bottom bar)
-  const yc = H * .870, ch = Math.min(H * .044, vw * .095);
-  const e = { yc, ch, x0: X(.07), x1: X(.38), Fx: X(.80) };
-  e.R = Math.min(H * .052, vw * .12);
-  e.Rc = e.R * .55;
-  e.Lr = (e.Fx - e.x1) * .78;
-  e.top = yc - ch / 2; e.bot = yc + ch / 2;
-  e.gauge = { cx: X(.255), cy: e.top - ch * .40 * 1.15 - 2, r: ch * .40 };
-  e.vent1 = { x: X(.10) + vw * .05, y: e.top - ch * .30 };
-  e.vent2 = { x: X(.33) + vw * .011, y: e.top - ch * .45 };
-  L.eng = e;
+  // bottom instrument bank: heading tape, two odometers, rotating cog
+  L.tape = { x: X(.12), y: H * .832, w: vw * .76, h: H * .046 };
+  const oy = H * .890, oh = H * .030;
+  L.odoL = { x: X(.12), y: oy, w: vw * .30, h: oh, n: 6 };
+  L.odoR = { x: X(.58), y: oy, w: vw * .30, h: oh, n: 6 };
+  L.cog  = { cx: X(.5), cy: oy + oh / 2, r: Math.min(oh * .62, vw * .045) };
 }
 
 // ---------- gears (moving background) ----------
@@ -200,7 +261,7 @@ function buildGears() {
   const vw = L.vw, X = L.X, gears = [];
   const make = (x, y, N, m, brass, a0, w) => {
     const Rp = N * m;
-    const g = { x, y, N, Rp, spr: gearSprite(Rp, N, brass), a0, w, step: TAU / N, brass, m };
+    const g = { x, y, N, Rp, spr: gearSprite(Rp, N, brass), sh: shadowSprite(Rp * 1.065), a0, w, step: TAU / N, brass, m };
     gears.push(g); return g;
   };
   const link = (g1, N2, phiDeg, brass) => {
@@ -220,48 +281,12 @@ function buildGears() {
 
 function drawGears(c, t) {
   for (const g of L.gears) {
+    const so = g.Rp * 2.4;
+    c.drawImage(g.sh.cvs, g.x - g.sh.size / 2 + SHX * so, g.y - g.sh.size / 2 + SHY * so, g.sh.size, g.sh.size);
     c.save(); c.translate(g.x, g.y); c.rotate(g.a0 + g.w * t);
     c.drawImage(g.spr.cvs, -g.spr.size / 2, -g.spr.size / 2, g.spr.size, g.spr.size);
     c.restore();
   }
-}
-
-// ---------- flywheel sprite ----------
-function wheelSprite(R) {
-  const size = Math.ceil(R * 2 + 8);
-  const cvs = document.createElement('canvas');
-  cvs.width = cvs.height = Math.ceil(size * dpr);
-  const c = cvs.getContext('2d');
-  c.scale(dpr, dpr); c.translate(size / 2, size / 2);
-  // counterweight (opposite the crank pin, which sits at local angle 0)
-  c.beginPath(); c.arc(0, 0, R * .80, Math.PI - .65, Math.PI + .65); c.arc(0, 0, R * .50, Math.PI + .65, Math.PI - .65, true); c.closePath();
-  c.fillStyle = '#2b2622'; c.fill(); c.lineWidth = 2; c.strokeStyle = '#B38A36'; c.stroke();
-  // spokes
-  for (let i = 0; i < 6; i++) {
-    c.save(); c.rotate(i * TAU / 6);
-    c.fillStyle = lin(c, 0, -R * .045, 0, R * .045, [[0, '#6b6358'], [.5, '#d9cfb8'], [1, '#3b362f']]);
-    c.fillRect(R * .12, -R * .045, R * .74, R * .09);
-    c.restore();
-  }
-  // rim
-  c.lineWidth = R * .16;
-  c.strokeStyle = lin(c, -R, -R, R, R, [[0, '#FFF0B8'], [.35, '#9C7428'], [.65, '#F2D58A'], [1, '#6a4a14']]);
-  c.beginPath(); c.arc(0, 0, R * .90, 0, TAU); c.stroke();
-  c.lineWidth = 1.5; c.strokeStyle = 'rgba(0,0,0,.5)';
-  c.beginPath(); c.arc(0, 0, R * .82, 0, TAU); c.stroke();
-  c.beginPath(); c.arc(0, 0, R * .98, 0, TAU); c.stroke();
-  for (let i = 0; i < 24; i++) {
-    const a = i * TAU / 24;
-    const g = c.createRadialGradient(Math.cos(a) * R * .9 - 1, Math.sin(a) * R * .9 - 1, 0, Math.cos(a) * R * .9, Math.sin(a) * R * .9, R * .03);
-    g.addColorStop(0, '#F8E6A8'); g.addColorStop(1, '#5a3f12');
-    c.fillStyle = g; c.beginPath(); c.arc(Math.cos(a) * R * .9, Math.sin(a) * R * .9, R * .028, 0, TAU); c.fill();
-  }
-  // hub
-  const hg = c.createRadialGradient(-R * .04, -R * .04, 0, 0, 0, R * .2);
-  hg.addColorStop(0, '#FFF0B8'); hg.addColorStop(.6, '#B38A36'); hg.addColorStop(1, '#4a3510');
-  c.fillStyle = hg; c.beginPath(); c.arc(0, 0, R * .19, 0, TAU); c.fill();
-  c.fillStyle = '#1a1209'; c.beginPath(); c.arc(0, 0, R * .05, 0, TAU); c.fill();
-  return { cvs, size };
 }
 
 // ---------- static drawing ----------
@@ -285,12 +310,18 @@ function guilloche(c, g) {
 
 function dial(c, g, o) {
   const sr = o.screwR || 1.12;
+  // recessed well + cast shadow of the raised bezel
+  const wellS = circ(g.cx, g.cy, g.r * 1.08);
+  c.fillStyle = 'rgba(0,0,0,.4)'; c.beginPath(); wellS(c); c.fill();
+  innerShadow(c, wellS, g.r * .05, .8);
+  dropShadow(c, circ(g.cx, g.cy, g.r * .99), g.r * .06, .65);
   for (let i = 0; i < 4; i++) {
     const a = rad(45 + 90 * i);
     rivet(c, px(g, a, g.r * sr), py(g, a, g.r * sr), g.r * .035);
   }
   c.lineWidth = g.r * .14; c.strokeStyle = brassStroke(c, g);
   c.beginPath(); c.arc(g.cx, g.cy, g.r * .93, 0, TAU); c.stroke();
+  bevel(c, circ(g.cx, g.cy, g.r), { x: g.cx - g.r, y: g.cy - g.r, w: g.r * 2, h: g.r * 2 }, g.r * .05, .55, .5);
   c.lineWidth = g.r * .03; c.strokeStyle = '#2a1a08';
   c.beginPath(); c.arc(g.cx, g.cy, g.r * .855, 0, TAU); c.stroke();
 
@@ -298,6 +329,7 @@ function dial(c, g, o) {
   const fg = c.createRadialGradient(g.cx - g.r * .2, g.cy - g.r * .25, 0, g.cx, g.cy, g.r);
   fg.addColorStop(0, o.face); fg.addColorStop(1, darken(o.face, light ? .5 : .3));
   c.fillStyle = fg; c.beginPath(); c.arc(g.cx, g.cy, g.r * .85, 0, TAU); c.fill();
+  c.save(); c.globalAlpha = light ? .10 : .07; c.fillStyle = grainPat; c.beginPath(); c.arc(g.cx, g.cy, g.r * .85, 0, TAU); c.fill(); c.restore();
   if (o.deco) o.deco(c, g);
 
   const total = o.majors * o.minors, steps = o.full ? total : total + 1;
@@ -325,16 +357,20 @@ function dial(c, g, o) {
     c.fillText(o.caption, g.cx, g.cy + g.r * o.capY);
     c.globalAlpha = 1;
   }
+  innerShadow(c, circ(g.cx, g.cy, g.r * .85), g.r * .045, light ? .5 : .8);   // face sits below the bezel
 }
 
 function pipe(c, cx) {
   const vw = L.vw, pw = vw * .042;
   c.fillStyle = lin(c, cx - pw / 2, 0, cx + pw / 2, 0, [[0, '#3a1c0b'], [.22, '#c97b43'], [.45, '#ffd6a0'], [.7, '#a95f33'], [1, '#2e1508']]);
+  dropShadow(c, rect(cx - pw / 2, -20, pw, H + 40, 0), vw * .018, .55);
   c.fillRect(cx - pw / 2, -20, pw, H + 40);
   [.10, .31, .60, .805, .94].forEach(f => {
     const y = H * f, fh = H * .014;
     c.fillStyle = lin(c, cx - pw * .8, 0, cx + pw * .8, 0, [[0, '#4a3510'], [.3, '#F2D58A'], [.55, '#FFF0B8'], [1, '#5a3f12']]);
+    dropShadow(c, rect(cx - pw * .8, y - fh / 2, pw * 1.6, fh, 3), vw * .006, .6);
     rr(c, cx - pw * .8, y - fh / 2, pw * 1.6, fh, 3); c.fill();
+    bevel(c, rect(cx - pw * .8, y - fh / 2, pw * 1.6, fh, 3), { x: cx - pw * .8, y: y - fh / 2, w: pw * 1.6, h: fh }, 2.5, .6, .5);
     c.strokeStyle = 'rgba(0,0,0,.6)'; c.lineWidth = 1.5; rr(c, cx - pw * .8, y - fh / 2, pw * 1.6, fh, 3); c.stroke();
     [-.6, -.2, .2, .6].forEach(k => rivet(c, cx + k * pw * .8, y, vw * .0045));
   });
@@ -342,58 +378,9 @@ function pipe(c, cx) {
   for (let y = H * .05; y < H; y += H * .105) { c.beginPath(); c.moveTo(cx - pw / 2, y); c.lineTo(cx + pw / 2, y); c.stroke(); }
 }
 
-function engineStatic(c) {
-  const e = L.eng, vw = L.vw, X = L.X;
-  const { top, bot, yc, ch } = e;
-  // iron bed
-  c.fillStyle = lin(c, 0, bot, 0, bot + ch * .22, [[0, '#5a554e'], [.5, '#2a2622'], [1, '#12100e']]);
-  c.fillRect(e.x0 - vw * .02, bot + 2, e.Fx - e.x0 + vw * .02, ch * .2);
-  for (let x = e.x0; x < e.Fx - e.R; x += vw * .07) rivet(c, x, bot + 2 + ch * .1, vw * .006);
-  // guide rails
-  const gyo = ch * .42, railEnd = e.Fx - e.Lr + e.Rc + ch * .3;
-  [-1, 1].forEach(s => {
-    c.fillStyle = lin(c, 0, yc + s * gyo - ch * .04, 0, yc + s * gyo + ch * .04, [[0, '#8d8a85'], [.5, '#f1eee6'], [1, '#4b4843']]);
-    c.fillRect(e.x1, yc + s * gyo - ch * .04, railEnd - e.x1, ch * .08);
-  });
-  // steam chest
-  const chX = X(.10), chW = vw * .10, chH = ch * .30;
-  c.fillStyle = lin(c, 0, top - chH, 0, top, [[0, '#F4DE9C'], [.5, '#B38A36'], [1, '#5B4016']]);
-  rr(c, chX, top - chH + 4, chW, chH, 6); c.fill();
-  [.15, .5, .85].forEach(k => rivet(c, chX + chW * k, top - chH * .5 + 2, vw * .006));
-  // cylinder body
-  c.fillStyle = lin(c, 0, top, 0, bot, [[0, '#5B4016'], [.22, '#F4DE9C'], [.5, '#C29A45'], [.8, '#8a6820'], [1, '#4A3410']]);
-  rr(c, e.x0, top, e.x1 - e.x0, ch, ch * .16); c.fill();
-  [.10, .34, .66, .90].forEach(f => {
-    const bx = e.x0 + (e.x1 - e.x0) * f - vw * .009;
-    c.fillStyle = lin(c, 0, top, 0, bot, [[0, '#1b1815'], [.3, '#6b645c'], [.6, '#3b362f'], [1, '#14110f']]);
-    c.fillRect(bx, top - 3, vw * .018, ch + 6);
-    rivet(c, bx + vw * .009, top + ch * .14, vw * .0055);
-    rivet(c, bx + vw * .009, bot - ch * .14, vw * .0055);
-  });
-  // end caps
-  const cap = (x, w) => {
-    c.fillStyle = lin(c, x, 0, x + w, 0, [[0, '#2a2622'], [.5, '#7b746a'], [1, '#1b1815']]);
-    rr(c, x, top - ch * .05, w, ch * 1.1, 8); c.fill();
-    [.18, .39, .61, .82].forEach(k => rivet(c, x + w / 2, top - ch * .05 + ch * 1.1 * k, vw * .0055));
-  };
-  cap(e.x0 - vw * .022, vw * .028);
-  cap(e.x1 - vw * .006, vw * .026);
-  c.fillStyle = lin(c, 0, yc - ch * .15, 0, yc + ch * .15, [[0, '#F4DE9C'], [.5, '#B38A36'], [1, '#5B4016']]);
-  c.fillRect(e.x1 + vw * .02, yc - ch * .15, vw * .012, ch * .3);       // gland nut
-  // chimney vent
-  const chimX = X(.33);
-  c.fillStyle = lin(c, chimX, 0, chimX + vw * .022, 0, [[0, '#5B4016'], [.4, '#F4DE9C'], [1, '#4A3410']]);
-  c.fillRect(chimX, top - ch * .40, vw * .022, ch * .44);
-  rr(c, chimX - vw * .006, top - ch * .46, vw * .034, ch * .10, 4); c.fill();
-  // pressure gauge on a stub pipe
-  const gg = e.gauge;
-  c.fillStyle = lin(c, gg.cx - vw * .007, 0, gg.cx + vw * .007, 0, [[0, '#5B4016'], [.5, '#F4DE9C'], [1, '#4A3410']]);
-  c.fillRect(gg.cx - vw * .007, gg.cy + gg.r, vw * .014, top - (gg.cy + gg.r) + 3);
-  dial(c, gg, { majors: 5, minors: 4, labels: [], start: 135, sweep: 270, full: false, face: '#E9DDBF', ink: '#2A1C0E', caption: 'PSI', capY: .42, labelR: .58, screwR: 1.5 });
-}
-
 function buildStatic() {
   const X = L.X, vw = L.vw, ink = '#E8CD8A';
+  bake = true; grainPat = makeGrain();
 
   // ----- BACK layer: aged bronze panel -----
   let [bc, c] = mkCanvas();
@@ -425,6 +412,12 @@ function buildStatic() {
   };
   blot('rgba(150,70,20,.17)', 16, 40, 150);
   blot('rgba(40,140,115,.13)', 12, 30, 120);
+  // matte grain, and one big light falloff (top-left lit, bottom-right in shade)
+  c.globalAlpha = .10; c.fillStyle = grainPat; c.fillRect(0, 0, W, H); c.globalAlpha = 1;
+  const lg = c.createRadialGradient(0, 0, 0, 0, 0, Math.max(W, H) * .95);
+  lg.addColorStop(0, 'rgba(255,228,176,.16)'); lg.addColorStop(1, 'rgba(255,228,176,0)');
+  c.fillStyle = lg; c.fillRect(0, 0, W, H);
+  c.fillStyle = lin(c, 0, 0, W, H, [[0, 'rgba(0,0,0,0)'], [.6, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,.28)']]); c.fillRect(0, 0, W, H);
   back = bc;
 
   // ----- FRONT layer -----
@@ -445,16 +438,20 @@ function buildStatic() {
 
   // ---- nixie clock housing ----
   const nx = L.nix;
+  dropShadow(c, rect(nx.x, nx.y, nx.w, nx.h, 14), vw * .012, .7);
   c.fillStyle = lin(c, 0, nx.y, 0, nx.y + nx.h, [[0, '#2a1b0d'], [1, '#120b05']]);
   rr(c, nx.x, nx.y, nx.w, nx.h, 14); c.fill();
+  innerShadow(c, rect(nx.x + 5, nx.y + 5, nx.w - 10, nx.h - 10, 10), nx.h * .09, .85);
   c.lineWidth = 6; c.strokeStyle = lin(c, nx.x, nx.y, nx.x + nx.w, nx.y + nx.h, [[0, '#FFF0B8'], [.3, '#9C7428'], [.6, '#F2D58A'], [1, '#6a4a14']]);
   rr(c, nx.x, nx.y, nx.w, nx.h, 14); c.stroke();
+  bevel(c, rect(nx.x, nx.y, nx.w, nx.h, 14), { x: nx.x, y: nx.y, w: nx.w, h: nx.h }, 4, .5, .55);
   [[0, 0], [1, 0], [0, 1], [1, 1]].forEach(([ax, ay]) => rivet(c, nx.x + 14 + ax * (nx.w - 28), nx.y + 14 + ay * (nx.h - 28), vw * .008));
   L.tubes.forEach(tb => {
     // brass socket
     c.fillStyle = lin(c, 0, tb.y + tb.h * .86, 0, tb.y + tb.h, [[0, '#F4DE9C'], [.5, '#9C7428'], [1, '#4A3410']]);
     rr(c, tb.x - tb.w * .04, tb.y + tb.h * .86, tb.w * 1.08, tb.h * .14, 4); c.fill();
     // glass
+    dropShadow(c, rect(tb.x, tb.y, tb.w, tb.h * .88, tb.w * .42), tb.w * .06, .7);
     c.fillStyle = lin(c, tb.x, 0, tb.x + tb.w, 0, [[0, '#0a0604'], [.5, '#1d1109'], [1, '#080403']]);
     rr(c, tb.x, tb.y, tb.w, tb.h * .88, tb.w * .42); c.fill();
     c.save(); rr(c, tb.x, tb.y, tb.w, tb.h * .88, tb.w * .42); c.clip();
@@ -467,7 +464,7 @@ function buildStatic() {
     }
     // unlit cathodes
     c.fillStyle = 'rgba(210,120,50,.07)'; c.textAlign = 'center'; c.textBaseline = 'middle';
-    c.font = `${tb.h * .60}px ${FN}`;
+    c.font = `${tb.h * .64}px ${FN}`;
     for (let d = 0; d < 10; d++) c.fillText(String(d), tb.x + tb.w / 2 + (d % 3 - 1) * .4, tb.y + tb.h * .44);
     c.restore();
     c.lineWidth = 2; c.strokeStyle = 'rgba(255,225,170,.28)';
@@ -493,27 +490,38 @@ function buildStatic() {
 
   // date window
   const dw = L.dateWin;
+  dropShadow(c, rect(dw.x - 3, dw.y - 3, dw.w + 6, dw.h + 6, 4), dw.h * .12, .7);
   c.fillStyle = '#C9A24A'; rr(c, dw.x - 3, dw.y - 3, dw.w + 6, dw.h + 6, 4); c.fill();
   c.fillStyle = '#0A0705'; rr(c, dw.x, dw.y, dw.w, dw.h, 3); c.fill();
+  innerShadow(c, rect(dw.x, dw.y, dw.w, dw.h, 3), dw.h * .16, .9);
 
   // nameplate
   const pl = L.plate;
+  dropShadow(c, rect(pl.x, pl.y, pl.w, pl.h, 4), pl.h * .25, .7);
   c.fillStyle = lin(c, 0, pl.y, 0, pl.y + pl.h, [[0, '#F4DE9C'], [.5, '#C29A45'], [1, '#7a5a1c']]);
   rr(c, pl.x, pl.y, pl.w, pl.h, 4); c.fill();
+  bevel(c, rect(pl.x, pl.y, pl.w, pl.h, 4), { x: pl.x, y: pl.y, w: pl.w, h: pl.h }, 2.5, .6, .5);
   c.lineWidth = 1.5; c.strokeStyle = 'rgba(0,0,0,.5)'; rr(c, pl.x, pl.y, pl.w, pl.h, 4); c.stroke();
   rivet(c, pl.x + pl.h * .5, pl.y + pl.h / 2, pl.h * .17); rivet(c, pl.x + pl.w - pl.h * .5, pl.y + pl.h / 2, pl.h * .17);
   c.fillStyle = '#2b1a08'; c.textAlign = 'center'; c.textBaseline = 'middle';
-  c.font = `italic bold ${pl.h * .52}px ${F}`;
-  c.fillText('Æther Chronometric Co. · No. 1887', pl.x + pl.w / 2, pl.y + pl.h / 2 + 1);
+  const ptxt = 'Æther Chronometric Co. · No. 1887';
+  let pfs = pl.h * .52;
+  c.font = `italic bold ${pfs}px ${F}`;
+  while (c.measureText(ptxt).width > pl.w - pl.h * 1.6 && pfs > 6) { pfs -= .5; c.font = `italic bold ${pfs}px ${F}`; }
+  c.fillStyle = 'rgba(255,240,190,.7)'; c.fillText(ptxt, pl.x + pl.w / 2 + 1, pl.y + pl.h / 2 + 2);   // engraved: lit lip below
+  c.fillStyle = '#2b1a08'; c.fillText(ptxt, pl.x + pl.w / 2, pl.y + pl.h / 2 + 1);
 
   // radar scope housing
   const sc = L.scope;
   rivet(c, sc.cx - sc.r * 1.25, sc.cy, sc.r * .05); rivet(c, sc.cx + sc.r * 1.25, sc.cy, sc.r * .05);
+  dropShadow(c, circ(sc.cx, sc.cy, sc.r * 1.1), sc.r * .1, .7);
   c.lineWidth = sc.r * .16; c.strokeStyle = brassStroke(c, sc);
   c.beginPath(); c.arc(sc.cx, sc.cy, sc.r * 1.04, 0, TAU); c.stroke();
+  bevel(c, circ(sc.cx, sc.cy, sc.r * 1.12), { x: sc.cx - sc.r * 1.12, y: sc.cy - sc.r * 1.12, w: sc.r * 2.24, h: sc.r * 2.24 }, sc.r * .06, .55, .5);
   const sg = c.createRadialGradient(sc.cx, sc.cy, 0, sc.cx, sc.cy, sc.r);
   sg.addColorStop(0, '#0b2a16'); sg.addColorStop(1, '#03100a');
   c.fillStyle = sg; c.beginPath(); c.arc(sc.cx, sc.cy, sc.r * .96, 0, TAU); c.fill();
+  innerShadow(c, circ(sc.cx, sc.cy, sc.r * .96), sc.r * .08, .9);
   c.strokeStyle = 'rgba(90,255,140,.28)'; c.lineWidth = 1.2;
   [.33, .66, .95].forEach(f => { c.beginPath(); c.arc(sc.cx, sc.cy, sc.r * f, 0, TAU); c.stroke(); });
   for (let i = 0; i < 12; i++) {
@@ -523,21 +531,26 @@ function buildStatic() {
 
   // turbine housing
   const ro = L.rotor;
+  dropShadow(c, circ(ro.cx, ro.cy, ro.r * 1.14), ro.r * .1, .7);
   c.lineWidth = ro.r * .2; c.strokeStyle = brassStroke(c, ro);
   c.beginPath(); c.arc(ro.cx, ro.cy, ro.r * 1.05, 0, TAU); c.stroke();
+  bevel(c, circ(ro.cx, ro.cy, ro.r * 1.15), { x: ro.cx - ro.r * 1.15, y: ro.cy - ro.r * 1.15, w: ro.r * 2.3, h: ro.r * 2.3 }, ro.r * .07, .55, .5);
   c.fillStyle = '#07080a'; c.beginPath(); c.arc(ro.cx, ro.cy, ro.r * .97, 0, TAU); c.fill();
+  innerShadow(c, circ(ro.cx, ro.cy, ro.r * .95), ro.r * .08, .9);
 
   // lamp housing
   const lp = L.lamp;
   c.fillStyle = '#08090B'; rr(c, lp.x - 8, lp.y - 8, lp.w + 16, lp.h + 16, 8); c.fill();
+  innerShadow(c, rect(lp.x - 8, lp.y - 8, lp.w + 16, lp.h + 16, 8), 7, .9);
   c.lineWidth = 5; c.strokeStyle = '#B38A36'; rr(c, lp.x - 8, lp.y - 8, lp.w + 16, lp.h + 16, 8); c.stroke();
 
-  engineStatic(c);
+  bankStatic(c);
 
   // switch bases, lamp bezels
-  for (let i = 0; i < 8; i++) rivet(c, X(.15 + .1 * i), H * .955, vw * .022);
+  for (let i = 0; i < 8; i++) rivet(c, X(.15 + .1 * i), H * .963, vw * .022);
   for (let i = 0; i < 7; i++) {
-    c.fillStyle = '#050607'; c.beginPath(); c.arc(X(.20 + .1 * i), H * .935, 10, 0, TAU); c.fill();
+    c.fillStyle = '#050607'; c.beginPath(); c.arc(X(.20 + .1 * i), H * .944, 10, 0, TAU); c.fill();
+    innerShadow(c, circ(X(.20 + .1 * i), H * .944, 10), 3, .9);
     c.lineWidth = 3; c.strokeStyle = '#C9A24A'; c.stroke();
   }
   front = bc;
@@ -549,10 +562,101 @@ function buildStatic() {
   c.fillStyle = v; c.fillRect(0, 0, W, H);
   vig = bc;
 
-  L.wheel = wheelSprite(L.eng.R);
+  L.cogSpr = gearSprite(L.cog.r / 1.065, 12, true);
+  bake = false;
 }
 
 // ---------- dynamic drawing ----------
+
+// ---------- bottom instrument bank ----------
+function brassFrame(c, x, y, w, h, pad) {
+  const bb = { x: x - pad, y: y - pad, w: w + pad * 2, h: h + pad * 2 };
+  dropShadow(c, rect(bb.x, bb.y, bb.w, bb.h, pad + 2), pad * .9, .7);
+  c.fillStyle = lin(c, 0, y - pad, 0, y + h + pad, [[0, '#F4DE9C'], [.5, '#9C7428'], [1, '#4A3410']]);
+  rr(c, bb.x, bb.y, bb.w, bb.h, pad + 2); c.fill();
+  bevel(c, rect(bb.x, bb.y, bb.w, bb.h, pad + 2), bb, pad * .35, .55, .5);
+  c.lineWidth = 2; c.strokeStyle = 'rgba(0,0,0,.6)'; rr(c, bb.x, bb.y, bb.w, bb.h, pad + 2); c.stroke();
+  c.fillStyle = '#0A0705'; rr(c, x, y, w, h, 4); c.fill();
+  innerShadow(c, rect(x, y, w, h, 4), Math.max(3, h * .12), .9);
+}
+function bankStatic(c) {
+  const vw = L.vw, tp = L.tape;
+  brassFrame(c, tp.x, tp.y, tp.w, tp.h, 10);
+  rivet(c, tp.x - 5, tp.y + tp.h / 2, vw * .006); rivet(c, tp.x + tp.w + 5, tp.y + tp.h / 2, vw * .006);
+  [L.odoL, L.odoR].forEach(o => {
+    brassFrame(c, o.x, o.y, o.w, o.h, 6);
+    rivet(c, o.x - 3, o.y + o.h / 2, vw * .004); rivet(c, o.x + o.w + 3, o.y + o.h / 2, vw * .004);
+  });
+  const g = L.cog;                        // cog seat
+  c.fillStyle = '#0A0705'; c.beginPath(); c.arc(g.cx, g.cy, g.r * 1.15, 0, TAU); c.fill();
+  c.lineWidth = 3; c.strokeStyle = '#B38A36'; c.stroke();
+}
+
+function odometer(c, o, value) {
+  const ww = o.w / o.n, mid = o.y + o.h / 2;
+  c.save(); rr(c, o.x, o.y, o.w, o.h, 4); c.clip();
+  c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.font = `bold ${o.h * .78}px ${F}`;
+  for (let i = 0; i < o.n; i++) {
+    const base = Math.pow(10, i);
+    let pos;
+    if (i === 0) pos = value;
+    else pos = Math.floor(value / base) + clamp01(((value / (base / 10)) % 10) - 9);
+    const wi = Math.floor(pos), fr = pos - wi;
+    const cx = o.x + (o.n - 1 - i) * ww + ww / 2;
+    for (let k = -1; k <= 1; k++) {
+      const y = mid + (k - fr) * o.h * 1.12;
+      c.fillStyle = '#F3E8C8';
+      c.fillText(String((((wi + k) % 10) + 10) % 10), cx, y);
+    }
+  }
+  c.fillStyle = lin(c, 0, o.y, 0, o.y + o.h, [[0, 'rgba(0,0,0,.92)'], [.28, 'rgba(0,0,0,0)'], [.72, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,.92)']]);
+  c.fillRect(o.x, o.y, o.w, o.h);
+  c.strokeStyle = 'rgba(180,140,60,.55)'; c.lineWidth = 1;
+  for (let i = 1; i < o.n; i++) { c.beginPath(); c.moveTo(o.x + i * ww, o.y); c.lineTo(o.x + i * ww, o.y + o.h); c.stroke(); }
+  c.restore();
+}
+
+function drawBank(c, t, d, sec) {
+  const tp = L.tape;
+  // --- scrolling heading tape ---
+  const heading = 180 + 70 * Math.sin(t * .15) + 25 * Math.sin(t * .41) + 6 * Math.sin(t * 1.3);
+  const span = 50, pxd = tp.w / span, h0 = heading - span / 2, h1 = heading + span / 2;
+  c.save(); rr(c, tp.x, tp.y, tp.w, tp.h, 6); c.clip();
+  c.textAlign = 'center'; c.textBaseline = 'middle';
+  for (let i = Math.floor(h0 / 2.5); i <= Math.ceil(h1 / 2.5); i++) {
+    const a = i * 2.5, x = tp.x + (a - h0) * pxd;
+    const m10 = i % 4 === 0, m5 = i % 2 === 0;
+    const len = tp.h * (m10 ? .38 : m5 ? .26 : .14);
+    c.strokeStyle = m10 ? '#E8CD8A' : 'rgba(232,205,138,.7)'; c.lineWidth = m10 ? 2 : 1;
+    c.beginPath(); c.moveTo(x, tp.y + tp.h * .08); c.lineTo(x, tp.y + tp.h * .08 + len); c.stroke();
+    if (m10) {
+      const deg = ((a % 360) + 360) % 360, card = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' }[deg];
+      c.fillStyle = card ? '#FF8A1F' : '#F3E8C8';
+      c.font = `${card ? 'bold ' : ''}${tp.h * (card ? .44 : .34)}px ${F}`;
+      c.fillText(card || String(Math.round(deg / 10)).padStart(2, '0'), x, tp.y + tp.h * .72);
+    }
+  }
+  c.fillStyle = lin(c, tp.x, 0, tp.x + tp.w, 0, [[0, 'rgba(0,0,0,.85)'], [.2, 'rgba(0,0,0,0)'], [.8, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,.85)']]);
+  c.fillRect(tp.x, tp.y, tp.w, tp.h);
+  c.fillStyle = 'rgba(255,255,255,.07)'; c.fillRect(tp.x, tp.y, tp.w, tp.h * .45);
+  c.strokeStyle = 'rgba(255,90,40,.9)'; c.lineWidth = 2;
+  c.beginPath(); c.moveTo(tp.x + tp.w / 2, tp.y); c.lineTo(tp.x + tp.w / 2, tp.y + tp.h); c.stroke();
+  c.restore();
+  c.fillStyle = '#FF8A1F';
+  c.beginPath(); c.moveTo(tp.x + tp.w / 2 - 8, tp.y - 11); c.lineTo(tp.x + tp.w / 2 + 8, tp.y - 11); c.lineTo(tp.x + tp.w / 2, tp.y + 1); c.closePath(); c.fill();
+
+  // --- odometers: seconds-of-day (left) and drifting altitude (right) ---
+  const sod = d.getHours() * 3600 + d.getMinutes() * 60 + sec;
+  odometer(c, L.odoL, sod);
+  odometer(c, L.odoR, 18240 + 6 * Math.sin(t * .23) + 3 * Math.sin(t * .61));
+
+  // --- brass cog between them ---
+  const g = L.cog, sp = L.cogSpr;
+  c.save(); c.translate(g.cx, g.cy); c.rotate(t * .9);
+  c.drawImage(sp.cvs, -sp.size / 2, -sp.size / 2, sp.size, sp.size); c.restore();
+}
+
 const ang = v => 135 + 270 * clamp01(v);
 const dark = '#1B1209', cream = '#F6EBCB';
 
@@ -563,7 +667,7 @@ function needle(c, g, deg, len, width, color, tail) {
     c.moveTo(-t, -width / 2); c.lineTo(l, -width / 5); c.lineTo(l, width / 5); c.lineTo(-t, width / 2);
     c.closePath();
   };
-  c.save(); c.translate(g.cx + g.r * .03, g.cy + g.r * .04); c.rotate(rad(deg));
+  c.save(); c.translate(g.cx + g.r * SHX, g.cy + g.r * SHY); c.rotate(rad(deg));
   c.fillStyle = 'rgba(0,0,0,.4)'; poly(); c.fill(); c.restore();
   c.save(); c.translate(g.cx, g.cy); c.rotate(rad(deg));
   c.fillStyle = color; poly(); c.fill(); c.restore();
@@ -583,7 +687,7 @@ function leaf(c, g, deg, len, width, tail, lume) {
     c.moveTo(-t, -w * .32); c.lineTo(l * .14, -w * .5); c.lineTo(l, 0); c.lineTo(l * .14, w * .5); c.lineTo(-t, w * .32);
     c.closePath();
   };
-  c.save(); c.translate(g.cx + g.r * .03, g.cy + g.r * .045); c.rotate(rad(deg));
+  c.save(); c.translate(g.cx + g.r * SHX, g.cy + g.r * SHY * 1.1); c.rotate(rad(deg));
   c.fillStyle = 'rgba(0,0,0,.45)'; shape(); c.fill(); c.restore();
   c.save(); c.translate(g.cx, g.cy); c.rotate(rad(deg));
   c.fillStyle = lin(c, 0, -w / 2, 0, w / 2, [[0, '#8A6A2A'], [.5, '#FFE9A8'], [1, '#6B4D18']]);
@@ -598,7 +702,7 @@ function leaf(c, g, deg, len, width, tail, lume) {
 
 function chronoHand(c, g, deg) {
   const r = g.r;
-  c.save(); c.translate(g.cx + r * .03, g.cy + r * .045); c.rotate(rad(deg));
+  c.save(); c.translate(g.cx + r * SHX, g.cy + r * SHY * 1.1); c.rotate(rad(deg));
   c.strokeStyle = 'rgba(0,0,0,.4)'; c.lineWidth = r * .016; c.lineCap = 'round';
   c.beginPath(); c.moveTo(-r * .22, 0); c.lineTo(r * .82, 0); c.stroke(); c.restore();
   c.save(); c.translate(g.cx, g.cy); c.rotate(rad(deg));
@@ -639,11 +743,38 @@ function rotatingBezel(c, g, rot) {
   c.closePath(); c.fill();
 }
 
+function bezelGlint(c, g) {            // shiny brass: a bright streak that slides round the rim as you tilt
+  const a = rad(-135) + gx * rad(55) - gy * rad(30);
+  c.save(); c.globalCompositeOperation = 'lighter'; c.lineCap = 'round';
+  c.lineWidth = g.r * .07; c.strokeStyle = 'rgba(255,240,200,.18)';
+  c.beginPath(); c.arc(g.cx, g.cy, g.r * .93, a - .45, a + .45); c.stroke();
+  c.lineWidth = g.r * .028; c.strokeStyle = 'rgba(255,250,230,.55)';
+  c.beginPath(); c.arc(g.cx, g.cy, g.r * .95, a - .22, a + .22); c.stroke();
+  c.restore();
+}
+function glassGlare(c, g) {            // glass over the small dials
+  c.save(); c.beginPath(); c.arc(g.cx, g.cy, g.r * .85, 0, TAU); c.clip();
+  const off = gx * g.r * .7;
+  c.fillStyle = lin(c, g.cx - g.r + off, g.cy - g.r, g.cx + off, g.cy + g.r * .1, [[0, 'rgba(255,248,225,.16)'], [1, 'rgba(255,248,225,0)']]);
+  c.fillRect(g.cx - g.r, g.cy - g.r, g.r * 2, g.r * 2);
+  c.restore();
+}
+function pipeGlint(c) {                // polished copper: highlight streak drifts across the pipe
+  const pw = L.vw * .042;
+  c.save(); c.globalCompositeOperation = 'lighter';
+  [L.X(.04), L.X(.96)].forEach(cx => {
+    const x = cx + gx * pw * .22 - pw * .04;
+    c.fillStyle = lin(c, x, 0, x + pw * .08, 0, [[0, 'rgba(255,240,210,0)'], [.5, 'rgba(255,240,210,.45)'], [1, 'rgba(255,240,210,0)']]);
+    c.fillRect(x, 0, pw * .08, H);
+  });
+  c.restore();
+}
+
 // nixie digits
 const nxs = Array.from({ length: 6 }, (_, i) => ({ cur: -1, prev: -1, t0: -9, dip: 0, dipAt: 2 + i * 1.3 }));
 function glowDigit(c, ch, tb, alpha, fl) {
   if (alpha <= 0.01) return;
-  const cx = tb.x + tb.w / 2, cy = tb.y + tb.h * .44, fs = tb.h * .60;
+  const cx = tb.x + tb.w / 2, cy = tb.y + tb.h * .44, fs = tb.h * .64;
   const gr = c.createRadialGradient(cx, cy, 0, cx, cy, tb.h * .62);
   gr.addColorStop(0, `rgba(255,120,30,${.30 * alpha * fl})`); gr.addColorStop(1, 'rgba(255,120,30,0)');
   c.fillStyle = gr; c.beginPath(); c.arc(cx, cy, tb.h * .62, 0, TAU); c.fill();
@@ -654,6 +785,12 @@ function glowDigit(c, ch, tb, alpha, fl) {
   c.strokeStyle = `rgba(255,236,190,${.55 * alpha * fl})`; c.lineWidth = 1.2; c.strokeText(ch, cx, cy);
 }
 function drawNixie(c, t, d, f) {
+  const nb = L.nix, bx = nb.x + nb.w / 2, by = nb.y + nb.h / 2;
+  const bg = c.createRadialGradient(bx, by, 0, bx, by, nb.w * .62);
+  bg.addColorStop(0, `rgba(255,120,30,${.13 + .05 * Math.sin(t * 1.1)})`); bg.addColorStop(1, 'rgba(255,120,30,0)');
+  c.globalCompositeOperation = 'lighter'; c.fillStyle = bg;
+  c.fillRect(nb.x - nb.w * .2, nb.y - nb.h, nb.w * 1.4, nb.h * 3);
+  c.globalCompositeOperation = 'source-over';
   const digs = [Math.floor(d.getHours() / 10), d.getHours() % 10, Math.floor(d.getMinutes() / 10), d.getMinutes() % 10,
                 Math.floor(d.getSeconds() / 10), d.getSeconds() % 10];
   L.tubes.forEach((tb, i) => {
@@ -665,8 +802,9 @@ function drawNixie(c, t, d, f) {
     if (s.prev >= 0 && a < 1) glowDigit(c, String(s.prev), tb, 1 - a, fl);
     glowDigit(c, String(s.cur), tb, a, fl);
     // glass highlight
-    c.fillStyle = lin(c, tb.x, 0, tb.x + tb.w * .35, 0, [[0, 'rgba(255,255,255,.18)'], [1, 'rgba(255,255,255,0)']]);
-    rr(c, tb.x + tb.w * .06, tb.y + tb.h * .05, tb.w * .30, tb.h * .70, tb.w * .15); c.fill();
+    const hx = tb.x + tb.w * (.14 + gx * .12);
+    c.fillStyle = lin(c, hx, 0, hx + tb.w * .30, 0, [[0, 'rgba(255,255,255,.2)'], [1, 'rgba(255,255,255,0)']]);
+    rr(c, hx, tb.y + tb.h * .05, tb.w * .30, tb.h * .70, tb.w * .15); c.fill();
   });
   const on = f < .55 ? 1 : .2;
   L.colon.forEach(k => [k.y1, k.y2].forEach(y => {
@@ -706,13 +844,13 @@ function frame(now) {
   const dow = d.getDay();
 
   gx += (tx - gx) * .08; gy += (ty - gy) * .08;
-  const { main, sub, tl, tr, bl, br, scope, rotor, eng } = L;
+  SHX = .03 - .035 * gx; SHY = .04 - .03 * gy;
+  const { main, sub, tl, tr, bl, br, scope, rotor } = L;
 
   // --- needle physics ---
   const tw = (k, s, amt) => { if (t > twitchAt[k]) { s.v += (Math.random() - .5) * amt; twitchAt[k] = t + 2 + Math.random() * 4; } };
   tw('tl', SP.tl, .5); tw('tr', SP.tr, .5); tw('bl', SP.bl, .45); tw('br', SP.br, .5);
   if (t > brbNext) { brbTarget = .12 + Math.random() * .8; brbNext = t + 1.2 + Math.random() * 3; }
-  const th = 3.6 * t + .9 * Math.sin(t * .5);               // crank angle
   const v = {
     tl:  SP.tl.step(dt, battery + wob(t, 1) * .012),
     tlb: SP.tlb.step(dt, .5 + .45 * Math.sin(t * .5)),
@@ -721,8 +859,7 @@ function frame(now) {
     bl:  SP.bl.step(dt, min / 60 + wob(t, 3) * .01),
     blb: SP.blb.step(dt, (Math.floor(sec) % 60) / 60),
     br:  SP.br.step(dt, dow / 6 + wob(t, 4) * .012),
-    brb: SP.brb.step(dt, brbTarget),
-    psi: SP.psi.step(dt, .55 + .16 * Math.sin(th * 2) + .05 * wob(t, 6))
+    brb: SP.brb.step(dt, brbTarget)
   };
 
   sw.forEach(s => {
@@ -731,12 +868,6 @@ function frame(now) {
   });
 
   // --- steam ---
-  const stroke = Math.floor(th / Math.PI);
-  if (stroke !== lastStroke) {
-    lastStroke = stroke;
-    const vt = stroke % 2 ? eng.vent1 : eng.vent2, s0 = L.vw * .012;
-    for (let i = 0; i < 3; i++) spawnPuff(vt.x + (Math.random() - .5) * s0, vt.y, s0 * (.8 + Math.random() * .6), (Math.random() - .3) * 14, -(40 + Math.random() * 40));
-  }
   if (t > leakAt) {
     leakAt = t + 2.5 + Math.random() * 4;
     const side = Math.random() > .5 ? 1 : -1;
@@ -753,8 +884,9 @@ function frame(now) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
 
+  const DX = Math.sin(t * TAU / 240) * 3, DY = Math.sin(t * TAU / 310) * 3;   // slow pixel drift (OLED burn-in guard)
   const layer = (scale, ax, ay, fn) => {
-    ctx.save(); ctx.translate(ax, ay);
+    ctx.save(); ctx.translate(ax + DX, ay + DY);
     ctx.translate(W / 2, H / 2); ctx.scale(scale, scale); ctx.translate(-W / 2, -H / 2);
     fn(); ctx.restore();
   };
@@ -777,40 +909,12 @@ function frame(now) {
     // --- nixie clock ---
     drawNixie(c, t, d, sec % 1);
 
-    // --- steam engine ---
-    const e = eng, wr = L.wheel;
-    // flywheel
-    c.save(); c.translate(e.Fx, e.yc); c.rotate(Math.PI - th);
-    c.drawImage(wr.cvs, -wr.size / 2, -wr.size / 2, wr.size, wr.size); c.restore();
-    const pinX = e.Fx - e.Rc * Math.cos(th), pinY = e.yc + e.Rc * Math.sin(th);
-    const xc = pinX - Math.sqrt(e.Lr * e.Lr - (e.Rc * Math.sin(th)) ** 2);
-    const cw = e.ch * .40, chh = e.ch * .50;
-    // piston rod
-    c.fillStyle = lin(c, 0, e.yc - e.ch * .07, 0, e.yc + e.ch * .07, [[0, '#8d8a85'], [.5, '#f6f3ea'], [1, '#4b4843']]);
-    c.fillRect(e.x1 + vw * .02, e.yc - e.ch * .07, xc - cw / 2 - (e.x1 + vw * .02), e.ch * .14);
-    // connecting rod
-    c.lineCap = 'round';
-    c.strokeStyle = 'rgba(0,0,0,.4)'; c.lineWidth = e.ch * .16;
-    c.beginPath(); c.moveTo(xc + 3, e.yc + 4); c.lineTo(pinX + 3, pinY + 4); c.stroke();
-    c.strokeStyle = '#4b4843'; c.lineWidth = e.ch * .16;
-    c.beginPath(); c.moveTo(xc, e.yc); c.lineTo(pinX, pinY); c.stroke();
-    c.strokeStyle = '#d9d4c6'; c.lineWidth = e.ch * .07;
-    c.beginPath(); c.moveTo(xc, e.yc - 1); c.lineTo(pinX, pinY - 1); c.stroke();
-    // crosshead
-    c.fillStyle = lin(c, 0, e.yc - chh / 2, 0, e.yc + chh / 2, [[0, '#F4DE9C'], [.5, '#B38A36'], [1, '#5B4016']]);
-    rr(c, xc - cw / 2, e.yc - chh / 2, cw, chh, 5); c.fill();
-    c.lineWidth = 1.5; c.strokeStyle = 'rgba(0,0,0,.6)'; c.stroke();
-    rivet(c, xc, e.yc, e.ch * .07);
-    // crank pin
-    c.fillStyle = '#2b2622'; c.beginPath(); c.arc(pinX, pinY, e.R * .11, 0, TAU); c.fill();
-    rivet(c, pinX, pinY, e.R * .07);
-    // gauge needle
-    needle(c, e.gauge, ang(v.psi), .8, e.gauge.r * .08, dark, .15); hub(c, e.gauge, e.gauge.r * .12);
+    drawBank(c, t, d, sec);
 
     // --- switches (brass levers) ---
     c.lineCap = 'round';
     sw.forEach((s, i) => {
-      const x = L.X(.15 + .1 * i), y = H * .955, dx = s.cur * vw * .012, dy = vw * .045 * (.85 + .15 * Math.abs(s.cur));
+      const x = L.X(.15 + .1 * i), y = H * .963, dx = s.cur * vw * .012, dy = vw * .045 * (.85 + .15 * Math.abs(s.cur));
       c.lineWidth = vw * .012; c.strokeStyle = '#D9B45A';
       c.beginPath(); c.moveTo(x, y); c.lineTo(x + dx, y - dy); c.stroke();
       const bx = x + dx, by = y - dy, br0 = vw * .013;
@@ -821,11 +925,12 @@ function frame(now) {
 
     // --- lamps ---
     ledCols.forEach((col, i) => {
-      const x = L.X(.20 + .1 * i), y = H * .935;
+      const x = L.X(.20 + .1 * i), y = H * .944;
       const on = Math.sin(t * ledF[i] * 2 + i * 1.7) > (i % 3 === 0 ? -.2 : .35);
       c.globalAlpha = on ? 1 : .15; c.fillStyle = col;
       c.beginPath(); c.arc(x, y, 7, 0, TAU); c.fill();
       if (on) { c.globalAlpha = .25; c.beginPath(); c.arc(x, y, 15, 0, TAU); c.fill(); }
+      c.globalAlpha = on ? .7 : .2; c.fillStyle = '#fff'; c.beginPath(); c.arc(x - 2.5, y - 2.5, 2, 0, TAU); c.fill();
     });
     c.globalAlpha = 1;
 
@@ -927,6 +1032,11 @@ function frame(now) {
     needle(c, br, ang(v.brb), .70, br.r * .03, '#FFD34D', .22);
     hub(c, br, br.r * .10);
 
+    // --- shiny highlights ---
+    [main, sub, tl, tr, bl, br, scope, rotor].forEach(g => bezelGlint(c, g));
+    [sub, tl, tr, bl, br].forEach(g => glassGlare(c, g));
+    pipeGlint(c);
+
     // --- steam puffs ---
     puffs.forEach(p => {
       const k = p.age / p.life, a = Math.pow(1 - k, 1.4) * .38;
@@ -963,6 +1073,12 @@ function frame(now) {
   });
 
   ctx.drawImage(vig, 0, 0, W, H);
+
+  // auto-dim after a period without touch (deeper at night)
+  const hr = d.getHours(), night = hr >= NIGHT_START || hr < NIGHT_END;
+  const target = (now - lastTouch) / 1000 > DIM_AFTER ? (night ? NIGHT_LEVEL : DIM_LEVEL) : 0;
+  dimA += (target - dimA) * Math.min(1, dt * 1.2);
+  if (dimA > .005) { ctx.fillStyle = `rgba(0,0,0,${dimA})`; ctx.fillRect(0, 0, W, H); }
 }
 
 // ---------- sizing ----------
@@ -972,8 +1088,9 @@ function resize() {
   cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
   layout(); buildGears(); buildStatic();
 }
-window.addEventListener('resize', resize);
-window.addEventListener('orientationchange', () => setTimeout(resize, 200));
+let rsT = 0;
+window.addEventListener('resize', () => { clearTimeout(rsT); rsT = setTimeout(resize, 200); });
+window.addEventListener('orientationchange', () => { clearTimeout(rsT); rsT = setTimeout(resize, 300); });
 
 // ---------- tilt ----------
 let motionSeen = false;
@@ -1002,15 +1119,22 @@ if (navigator.getBattery) {
 // ---------- fullscreen / wake lock ----------
 let wake = null;
 async function keepAwake() {
-  try { if ('wakeLock' in navigator) wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+  if (document.visibilityState !== 'visible' || wake || !('wakeLock' in navigator)) return;
+  try {
+    wake = await navigator.wakeLock.request('screen');
+    wake.addEventListener('release', () => { wake = null; setTimeout(keepAwake, 500); });
+  } catch (e) { wake = null; }
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && document.fullscreenElement) keepAwake(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
+window.addEventListener('pointerdown', () => { wasDim = dimA > .2; lastTouch = performance.now(); keepAwake(); }, true);
+keepAwake();                                     // always on: ask as soon as the page opens
 
 const hint = document.getElementById('hint');
 setTimeout(() => hint.classList.add('show'), 600);
 setTimeout(() => hint.classList.remove('show'), 5000);
 
 document.addEventListener('click', async () => {
+  if (wasDim) { wasDim = false; return; }      // first tap on a dimmed screen only wakes it
   hint.classList.remove('show');
   if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
     try { await DeviceMotionEvent.requestPermission(); } catch (e) {}
@@ -1019,15 +1143,21 @@ document.addEventListener('click', async () => {
     if (!document.fullscreenElement) {
       await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
       keepAwake();
+      try { await screen.orientation.lock('portrait'); } catch (e) {}   // only allowed while fullscreen
     } else {
+      try { screen.orientation.unlock(); } catch (e) {}
       await document.exitFullscreen();
-      if (wake) { wake.release(); wake = null; }
     }
   } catch (e) { keepAwake(); }
 });
 
 // ---------- service worker ----------
 if ('serviceWorker' in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadController && !reloaded) { reloaded = true; location.reload(); }
+  });
   window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
 }
 
