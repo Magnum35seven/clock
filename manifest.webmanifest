@@ -1,14 +1,14 @@
 {
-  "name": "Cockpit Wall",
-  "short_name": "Cockpit",
+  "name": "Aether Chronometer",
+  "short_name": "Aether",
   "description": "Live aircraft-instrument panel: real clock, battery arc, tilt parallax.",
   "start_url": "./",
   "scope": "./",
   "display": "fullscreen",
   "display_override": ["fullscreen", "standalone"],
   "orientation": "portrait",
-  "background_color": "#0f1216",
-  "theme_color": "#0f1216",
+  "background_color": "#1a120a",
+  "theme_color": "#1a120a",
   "icons": [
     { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
