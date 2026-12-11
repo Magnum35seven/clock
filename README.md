@@ -1,4 +1,4 @@
-# Cockpit Chrono (v6)
+# Cockpit Chrono (v7: skins)
 
 An aircraft-cockpit instrument panel that runs as a Progressive Web App (PWA): worn gunmetal
 panel, matte-black dials with white painted numerals, an orange battery glow on the outer
@@ -29,6 +29,15 @@ No frameworks, no network calls, no paid APIs. Everything is drawn on one HTML c
 2. Open it from the home screen: fullscreen, locked to portrait.
 3. **Tap once** to toggle fullscreen (this also locks portrait in a normal browser tab).
    If the screen is dimmed, the first tap only wakes it.
+
+## Skins
+
+Tap the **CHARGE gauge** (top-left small dial) to cycle skins. The choice is remembered.
+
+- **Cockpit:** worn gunmetal aircraft panel, black dials with white painted numerals, yellow 7-segment digits, lime LCD, steel screws, orange LED bar.
+- **Sandstone:** layered sandstone panel with cracks, pits, strata and masonry joints; granite and basalt bezels; engraved (not printed) numerals; bronze studs; turquoise glowing digits and LED bar; terracotta and turquoise dials; carved stone wheels turning behind; falling sand instead of dust; matte surfaces with softer glints.
+
+Tapping anywhere else still toggles fullscreen. To add a skin, copy one of the entries in `SKINS` (top of the script), change the colours, and (for a new panel texture) write a `paint...Panel` function.
 
 ## What's on the panel
 
@@ -94,4 +103,4 @@ To force a clean update change `CACHE = 'cockpitwall-v6'` in `sw.js`.
 - **Digital clock colour:** `#FFC61E` in `drawDigital()` and the sub-dial block
 - **Fonts:** `FS` at the top of the script
 
-The steampunk brass version is a separate build (v5).
+The steampunk brass version is a separate build (v5) and can be added as a third skin.
