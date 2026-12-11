@@ -1,8 +1,8 @@
-# Aether Chronometer (v5)
+# Cockpit Chrono (v6)
 
-A steampunk cockpit instrument panel that runs as a Progressive Web App (PWA).
-It's a live "dashboard wallpaper": a brass chronometer, nixie-tube digital clock,
-spring-driven gauges, turning gears, a radar scope, a heading tape and more.
+An aircraft-cockpit instrument panel that runs as a Progressive Web App (PWA): worn gunmetal
+panel, matte-black dials with white painted numerals, an orange battery glow on the outer
+scale, yellow 7-segment digital clock, lime LCD, attitude indicator, radar and more.
 No frameworks, no network calls, no paid APIs. Everything is drawn on one HTML canvas.
 
 > A PWA can't be set as the Android *system* wallpaper (only native apps can).
@@ -19,93 +19,79 @@ No frameworks, no network calls, no paid APIs. Everything is drawn on one HTML c
 
 ## Deploy (GitHub Pages)
 
-1. Put **all five files** in the root of a repo (or a folder) and push.
+1. Put **all five files** in the root of a repo (or folder) and push.
 2. Repo **Settings → Pages**: deploy from the branch, root folder.
-3. Wait about a minute, then open `https://<user>.github.io/<repo>/` in Chrome on your phone.
-
-PWAs need HTTPS, which GitHub Pages provides.
+3. After about a minute open `https://<user>.github.io/<repo>/` in Chrome on your phone.
 
 ## Install and use
 
-1. In Chrome: menu (⋮) → **Install app** (or **Add to Home screen**).
-2. Open it from the home screen. The installed app runs fullscreen and locked to portrait.
-3. **Tap once** to toggle fullscreen. This also keeps the screen awake and locks portrait.
-   (In a normal browser tab, Chrome only allows rotation lock while fullscreen.)
+1. Chrome menu (⋮) → **Install app** (or **Add to Home screen**).
+2. Open it from the home screen: fullscreen, locked to portrait.
+3. **Tap once** to toggle fullscreen (this also locks portrait in a normal browser tab).
+   If the screen is dimmed, the first tap only wakes it.
 
 ## What's on the panel
 
-- **Main dial:** hour/minute hands with amber lume, red sweeping seconds hand, date window,
-  rotating bezel ring, orange battery arc, 1/100-second sub-dial, glass sheen
-- **Nixie clock:** 24-hour HH:MM:SS with fading digit changes and tube flicker
-- **Four gauges:** battery, hours, minutes+seconds, day of week. Spring-physics needles that
+- **Main chronograph:** white baton hour/minute hands, orange sweep-second hand, minute scale
+  with numerals, date window, slim rotating outer ring, and an orange glow along the outer
+  scale that shows battery level (turns red when low, shows a travelling spark while charging)
+- **Yellow digital clock:** HH:MM with blinking colon and seconds, 7-segment LED style
+- **Sub-dial:** big yellow digital seconds with an orbiting marker
+- **Four gauges:** charge, hours, minutes+seconds, day of week. Spring-physics needles that
   overshoot and twitch, each with a second live needle
-- **Radar scope** and **turbine**
-- **Heading tape**, **two odometers** (seconds of day, drifting altitude), and a brass cog
-- **Switches and lamps** that flip and blink at random
-- **Background:** meshing gears, copper pipes that leak steam, drifting embers
-- **Tilt parallax:** layers shift with the phone's motion sensor (mouse movement on desktop)
+- **Radar scope** and an **attitude indicator** whose horizon follows your phone's tilt
+- **Lime LCD** showing battery percentage (with CHG while charging)
+- **Right-rail LED bar** that follows battery level, **left-rail caution lamp**
+- **Heading tape**, two **odometers** (seconds of day, drifting altitude), a steel cog
+- **Switches and lamps** that flip and blink at random, gears turning faintly behind the panel
 
 ## Lighting and surfaces
 
-One light source sits at the **top-left** of the panel.
-
-- **Raised parts** (bezels, plates, nameplate, pipe flanges, rivets): lit top-left edge, dark bottom-right edge, soft cast shadow
-- **Sunken parts** (dial wells and faces, tape window, odometers, nixie bay, date window, lamps): inner shadow along the top/left edges
-- **Matte** surfaces (bronze plates, ivory/green/red dial faces): fine grain and broad soft light falloff
-- **Shiny** surfaces (brass bezels, glass, copper pipes, nixie tubes): bright streaks that slide as you tilt the phone
-- Needle, hand and gear shadows lengthen and shorten with tilt
-
-Shadows and bevels are painted once at start-up (cheap). Only the highlights and shadow offsets animate.
+One light source at the top-left. Raised parts (bezels, plates, screws) have a lit edge, a dark
+edge and a cast shadow. Sunken parts (dial faces, windows, tubes, lamps) have inner shadows.
+Matte surfaces get fine grain; shiny surfaces (chrome bezels, glass, steel rails) get bright
+streaks that slide as you tilt the phone. Shadows and bevels are painted once at start-up;
+only highlights and shadow offsets animate.
 
 ## Always on
 
-- The app requests a **screen wake lock** as soon as it opens and renews it automatically
-  (after switching apps, after the screen turns back on, etc.), so no tap is needed.
-- It **auto-dims** after 90 seconds without a touch (deeper between 22:00 and 06:00).
-  The first tap on a dimmed screen only wakes it.
-- The whole picture **drifts by about 3 px** over several minutes so an OLED screen never
-  holds one pixel pattern (burn-in guard).
+- Requests a **screen wake lock** at start-up and renews it automatically.
+- **Auto-dims** after 90 s without a touch (deeper 22:00-06:00); first tap just wakes it.
+- The picture **drifts about 3 px** over several minutes (OLED burn-in guard).
 - Tune `DIM_AFTER`, `DIM_LEVEL`, `NIGHT_LEVEL`, `NIGHT_START`, `NIGHT_END` at the top of the script.
-- A web page cannot override the phone itself. For a true always-on dock, also use
-  **Settings → Developer options → Stay awake** (while charging) and keep the phone plugged in.
-  Battery saver mode and some manufacturers' power managers can still release the wake lock.
+- A web page can't override the phone. For a true always-on dock also enable
+  **Developer options → Stay awake** (while charging). Battery saver can still release the lock.
 
 ## Live data used
 
-- **Time and date:** from the device clock
-- **Battery level and charging:** Battery Status API (Chrome/Android only). Where it isn't
-  available the battery arc stays at 80%. While charging the arc shows a travelling spark
-  and the lamp pulses amber.
+- **Time/date:** device clock
+- **Battery level and charging:** Battery Status API (Chrome/Android only). Elsewhere the
+  battery shows as 80%.
+- **Tilt:** device motion sensor (mouse movement on desktop)
 
 ## Updating
 
-Upload the new files over the old ones. `sw.js` always checks the network first, so the
-new version arrives on the next open (the page reloads itself once when a new service worker
-takes over). If an old version seems stuck: open the page, reload twice, or clear the site's
-data in Chrome's site settings.
-
-To force a clean update, change `CACHE = 'cockpitwall-v4'` in `sw.js` to a new name.
+Upload the new files over the old ones. `sw.js` checks the network first, so the new version
+arrives on the next open (the page reloads itself once when a new service worker takes over).
+If an old version seems stuck: reload twice, or clear the site's data in Chrome's site settings.
+To force a clean update change `CACHE = 'cockpitwall-v6'` in `sw.js`.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---------|-----|
-| Old design still showing | Reload twice; check `/sw.js` on your site shows the newest cache name |
-| Rotates to landscape | Install the app, or tap once for fullscreen (locks portrait). Also check the phone's auto-rotate setting |
-| Tilt parallax moves the wrong way | In `index.html`, flip the sign of `tx` or `ty` in the `devicemotion` handler |
-| No tilt effect on iPhone | Tap the screen once; iOS asks for motion permission |
-| Screen still turns off | Wake lock can be refused by battery saver. Plug in, turn battery saver off, enable Developer options → Stay awake |
-| Phone runs warm / battery drain | The app animates at full frame rate. Lower the load by reducing the `parts` (embers) count or the gear chains in `buildGears()` |
-| Battery arc stuck at 80% | Browser has no Battery API (non-Chrome); this is expected |
+| Old design still showing | Reload twice; check `/sw.js` on your site shows `cockpitwall-v6` |
+| Rotates to landscape | Install the app, or tap once for fullscreen. Check auto-rotate |
+| Tilt moves the wrong way | Flip the sign of `tx` or `ty` in the `devicemotion` handler |
+| No tilt on iPhone | Tap once; iOS asks for motion permission |
+| Screen still turns off | Battery saver can refuse the wake lock; enable Stay awake |
+| Phone runs warm | Reduce the `parts` (dust) count or the gear chains in `buildGears()` |
 
 ## Customising (all in `index.html`)
 
-- **Colours:** brass tones are defined near the top (`BRASS`) and in `buildStatic()`
-- **Layout:** `layout()` positions every gauge as a fraction of screen size
-- **Gear chains:** `buildGears()`
-- **Fonts:** `F` (serif labels) and `FN` (nixie digits) at the top of the script
+- **Layout:** `layout()` positions everything as fractions of screen size
+- **Colours:** `INK`, `STEEL`/`GUN` ring palettes, and the face colours in `buildStatic()`
+- **Digital clock colour:** `#FFC61E` in `drawDigital()` and the sub-dial block
+- **Fonts:** `FS` at the top of the script
 
-## Notes
-
-- Layout is designed for portrait phones. On wide screens the panel is centred.
-- Works offline after the first load.
+The steampunk brass version is a separate build (v5).
